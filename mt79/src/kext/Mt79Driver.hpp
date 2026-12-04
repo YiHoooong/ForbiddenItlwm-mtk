@@ -108,6 +108,17 @@ public:
                                      apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
   virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
   virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
+
+  /* The work loop has to come from the driver: IO80211Controller's own
+   * createWorkQueue()/getWorkQueue() are `return 0` stubs, and its
+   * createWorkLoop() simply tail-calls createWorkQueue(). Without these four
+   * overrides IONetworkController::start() calls createWorkLoop(), gets false,
+   * and returns false -- which is exactly what the kernel log shows as
+   * "IO80211Controller::start fails". */
+  virtual bool createWorkLoop() APPLE_KEXT_OVERRIDE;
+  virtual IOWorkLoop *getWorkLoop() const APPLE_KEXT_OVERRIDE;
+  virtual bool createWorkQueue() APPLE_KEXT_OVERRIDE;
+  virtual IO80211WorkQueue *getWorkQueue() const APPLE_KEXT_OVERRIDE;
 #endif
 
   /* Shared with the debug user client. */

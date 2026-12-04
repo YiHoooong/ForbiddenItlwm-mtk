@@ -113,7 +113,12 @@ IOService *com_mt79_driver::probe(IOService *provider, SInt32 *score) {
 }
 
 bool com_mt79_driver::start(IOService *provider) {
-  if (!super::start(provider)) return false;
+  if (!super::start(provider)) {
+#if MT79_WITH_IO80211
+    IOLog("MT79: IO80211Controller::start refused; work loop was %p\n", fWorkLoop);
+#endif
+    return false;
+  }
 
   /* Safety gate: `mt79=0` in boot-args makes the driver do nothing at all, so a
    * bad bring-up can never lock the machine out of a normal boot. */
@@ -145,7 +150,9 @@ bool com_mt79_driver::start(IOService *provider) {
     return false;
   }
 
-  fWorkLoop = IOWorkLoop::workLoop();
+  /* super::start() already asked us for one through createWorkLoop(); only the
+   * stand-alone (non-IO80211) build gets here without a loop. */
+  if (fWorkLoop == nullptr) fWorkLoop = IOWorkLoop::workLoop();
   if (fWorkLoop == nullptr) {
     IOLog("MT79: cannot create work loop\n");
     return false;
@@ -860,6 +867,37 @@ IOReturn com_mt79_driver::setGET_DEBUG_INFO(IO80211SkywalkInterface *interface,
 CCLogStream *com_mt79_driver::getLogger() const { return nullptr; }
 
 CommonFaultReporter *com_mt79_driver::getFaultReporterFromDriver() { return nullptr; }
+
+/* ------------------------------------------------------------------------ */
+/* Work loop                                                                */
+/* ------------------------------------------------------------------------ */
+/*
+ * IONetworkController::start() calls createWorkLoop() and gives up if it
+ * returns false; IO80211Controller implements it as a tail call to
+ * createWorkQueue(), whose body is `xor eax, eax; ret`. So the base class
+ * cannot supply a loop -- the driver has to. Apple's own Wi-Fi drivers do the
+ * same, which is why the Airport surface exposes both spellings.
+ *
+ * IO80211WorkQueue is what the rest of the family expects (LQM, WCL and the
+ * Skywalk glue all take IO80211WorkQueue *), so prefer its factory and fall
+ * back to a plain IOWorkLoop if the factory ever declines.
+ */
+bool com_mt79_driver::createWorkQueue() {
+  if (fWorkLoop == nullptr) {
+    fWorkLoop = IO80211WorkQueue::workQueue();
+    if (fWorkLoop == nullptr) fWorkLoop = IOWorkLoop::workLoop();
+  }
+  IOLog("MT79: work loop %p (%s)\n", fWorkLoop, fWorkLoop != nullptr ? "ready" : "unavailable");
+  return fWorkLoop != nullptr;
+}
+
+IO80211WorkQueue *com_mt79_driver::getWorkQueue() const {
+  return OSDynamicCast(IO80211WorkQueue, fWorkLoop);
+}
+
+bool com_mt79_driver::createWorkLoop() { return createWorkQueue(); }
+
+IOWorkLoop *com_mt79_driver::getWorkLoop() const { return fWorkLoop; }
 
 #endif /* MT79_WITH_IO80211 */
 

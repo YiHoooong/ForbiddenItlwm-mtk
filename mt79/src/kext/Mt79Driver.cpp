@@ -113,6 +113,28 @@ IOService *com_mt79_driver::probe(IOService *provider, SInt32 *score) {
 }
 
 bool com_mt79_driver::start(IOService *provider) {
+  /* First statement in the whole driver, deliberately. A hang leaves no panic
+   * report and no nvram record, so the only way to tell "the driver ran and then
+   * blocked" from "the driver never ran" is to have a line on the boot console
+   * that precedes everything else. If this line is missing from a frozen screen,
+   * nothing below it executed. */
+  IOLog("MT79: start entered, provider %p\n", provider);
+
+  /* `mt79mode` separates the two ways this kext can hurt a boot:
+   *  0  presence test -- the bundle loads and matches, then refuses the device
+   *     without touching IO80211 or the hardware at all. A hang here means the
+   *     kext's mere presence is the problem, not any code we wrote.
+   *  1  the Airport chain -- work loop, super::start(), then mt79stage decides
+   *     how far into the device bring-up it goes.
+   *  2  the stand-alone build's behaviour (no IO80211 involvement). */
+  int mode = MT79_WITH_IO80211 ? 0 : 2;
+  PE_parse_boot_argn("mt79mode", &mode, sizeof(mode));
+  setProperty("MT79Mode", (uint64_t)mode, 32);
+  if (mode == 0) {
+    IOLog("MT79: mt79mode=0, presence test only, refusing the device\n");
+    return false;
+  }
+
   /* Safety gate: `mt79=0` in boot-args makes the driver do nothing at all, so a
    * bad bring-up can never lock the machine out of a normal boot. Checked before
    * anything else, including the Airport work loop. */

@@ -158,6 +158,8 @@ struct Device {
   uint8_t peer_wcid = 1;
   /* Last association error, so a user-space tool can report why it failed. */
   char last_err[96] = {0};
+  char sta_rsp_hex[100] = {0}; /* raw bytes of the last response we parsed */
+  uint32_t sta_rsp_len = 0;
   uint64_t sta_next_retry_us = 0;
   Rx8023Sink sink8023 = nullptr;
   void *sink8023_ctx = nullptr;

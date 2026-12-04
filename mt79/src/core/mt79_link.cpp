@@ -20,11 +20,20 @@ namespace {
 constexpr uint32_t kAuthRetryMs = 500;
 constexpr uint32_t kAssocRetryMs = 1000;
 constexpr uint32_t kMaxRetries = 5;
-constexpr uint8_t kPeerWcidFirst = 1;
+/* Slot 1 is refused by the firmware even when it is free (UNI status 0x00010003
+ * on the very first association of a boot); 2 upwards work. */
+constexpr uint8_t kPeerWcidFirst = 2;
 constexpr uint8_t kPeerWcidLast = 7; /* WTBL slots a client may use */
 
 bool is_from(const uint8_t *frame, const uint8_t addr[6]) {
   return memcmp(frame + 10, addr, 6) == 0;
+}
+
+/* Responses are broadcast-ish: every station in range sees other stations'
+ * authentication and association responses, because addr2 is the BSSID either
+ * way. Only frames addressed to us are ours. */
+bool is_to(const uint8_t *frame, const uint8_t addr[6]) {
+  return memcmp(frame + 4, addr, 6) == 0;
 }
 
 } // namespace
@@ -188,6 +197,7 @@ bool Device::sta_send_data(const uint8_t *eth, uint32_t len) {
 void Device::sta_on_mgmt(const RxFrame &f) {
   if (sta.state == StaState::idle || f.len < 24) return;
   if (!is_from(f.data, sta_cfg.bssid)) return;
+  if (!is_to(f.data, mac)) return;
 
   const uint8_t subtype = static_cast<uint8_t>((f.data[0] >> 4) & 0xf);
 
@@ -206,6 +216,20 @@ void Device::sta_on_mgmt(const RxFrame &f) {
     }
     (void)sta_send_assoc();
     return;
+  }
+
+  /* Keep the raw bytes of any management response we act on. */
+  {
+    uint32_t p = 0;
+    static const char kHex[] = "0123456789abcdef";
+    const uint32_t n = (f.len < 32) ? f.len : 32;
+    for (uint32_t i = 0; i < n && p + 3 < sizeof(sta_rsp_hex); i++, p += 3) {
+      sta_rsp_hex[p] = kHex[(f.data[i] >> 4) & 0xf];
+      sta_rsp_hex[p + 1] = kHex[f.data[i] & 0xf];
+      sta_rsp_hex[p + 2] = ' ';
+    }
+    sta_rsp_hex[p] = '\0';
+    sta_rsp_len = f.len;
   }
 
   if (subtype == WLAN_FC_STYPE_ASSOC_RSP && sta.state == StaState::assoc_sent) {

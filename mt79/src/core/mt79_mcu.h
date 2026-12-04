@@ -394,10 +394,12 @@ inline McuStaRecBasic mcu_make_sta_rec_peer(uint8_t wcid, const uint8_t addr[6],
   r.muar_idx = 0;
   r.tag = STA_REC_BASIC;
   r.len = 20;
-  /* We are the client: the peer is an AP, so the record type is INFRA_STA.
-   * INFRA_AP means "this record describes a station that joined *our* AP",
-   * which the firmware rejects for a station-mode interface. */
-  r.conn_type = CONNECTION_INFRA_STA;
+  /* Naming is inverted from what it looks like: upstream
+   * mt76_connac_mcu_sta_basic_tlv() uses CONNECTION_INFRA_AP for
+   * NL80211_IFTYPE_STATION -- i.e. when *we* are the client. INFRA_STA is for
+   * the AP side. Getting this wrong makes the firmware reject the record with
+   * UNI status 0x00010003. */
+  r.conn_type = CONNECTION_INFRA_AP;
   r.conn_state = CONN_STATE_PORT_SECURE;
   r.qos = 1;
   r.aid = aid;

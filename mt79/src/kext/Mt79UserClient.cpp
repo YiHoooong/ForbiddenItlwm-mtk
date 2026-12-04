@@ -269,6 +269,8 @@ IOReturn com_mt79_userclient::externalMethod(uint32_t selector, IOExternalMethod
       info->channel = dev->sta_cfg.channel;
       info->ssid_len = dev->sta_cfg.ssid_len;
       memcpy(info->ssid, dev->sta_cfg.ssid, sizeof(info->ssid));
+      memcpy(info->last_err, dev->last_err, sizeof(info->last_err));
+      info->last_err[sizeof(info->last_err) - 1] = '\0';
       break;
     }
     default:

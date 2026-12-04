@@ -30,14 +30,22 @@ bool is_from(const uint8_t *frame, const uint8_t addr[6]) {
 } // namespace
 
 bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool force) {
-  if (!dma_running || !mac_set) {
-    set_err(err, "device not ready");
+  /* Record the reason on every failure path so `mt79ctl sta` can show it. */
+  auto fail = [this, err](const char *msg) {
+    set_err(err, msg);
+    uint32_t n = 0;
+    while (msg[n] != '\0' && n + 1 < sizeof(last_err)) {
+      last_err[n] = msg[n];
+      n++;
+    }
+    last_err[n] = '\0';
     return false;
-  }
-  if (ssid == nullptr || ssid_len > MT79_STA_MAX_SSID) {
-    set_err(err, "bad SSID");
-    return false;
-  }
+  };
+
+  last_err[0] = '\0';
+
+  if (!dma_running || !mac_set) return fail("device not ready");
+  if (ssid == nullptr || ssid_len > MT79_STA_MAX_SSID) return fail("bad SSID");
 
   /* Mesh setups publish the same SSID from several BSSIDs with wildly
    * different signal levels; the first match can be the weakest one, and an AP
@@ -51,14 +59,10 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
   }
   if (found == nullptr) {
     /* Not in the table yet: run a survey and let the caller retry. */
-    set_err(err, "SSID not seen yet, run a full scan first");
     begin_scan(300, true);
-    return false;
+    return fail("SSID not seen yet (scan started)");
   }
-  if (found->privacy && !force) {
-    set_err(err, "network is encrypted (WPA2 not implemented yet)");
-    return false;
-  }
+  if (found->privacy && !force) return fail("network is encrypted (WPA2 unimplemented)");
 
   const uint8_t ch = (found->channel != 0) ? found->channel : channel;
 
@@ -74,18 +78,12 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
   sta.rssi = found->rssi;
 
   Str e2;
-  if (!set_channel(ch, sta_cfg.width_mhz, &e2)) {
-    set_err(err, "retune failed");
-    return false;
-  }
+  if (!set_channel(ch, sta_cfg.width_mhz, &e2)) return fail("retune failed");
 
   /* The firmware will not transmit a unicast management frame to a peer it has
    * no record for: BSS + peer STA records have to exist before the first
    * authentication frame, not after association. */
-  if (!sta_program_bss()) {
-    set_err(err, "BSS/peer record programming failed");
-    return false;
-  }
+  if (!sta_program_bss()) return fail("BSS/peer record programming failed");
 
   Str s;
   s.add("associating to ");

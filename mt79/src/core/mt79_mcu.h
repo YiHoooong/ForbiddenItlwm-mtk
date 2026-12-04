@@ -394,7 +394,10 @@ inline McuStaRecBasic mcu_make_sta_rec_peer(uint8_t wcid, const uint8_t addr[6],
   r.muar_idx = 0;
   r.tag = STA_REC_BASIC;
   r.len = 20;
-  r.conn_type = CONNECTION_INFRA_AP;
+  /* We are the client: the peer is an AP, so the record type is INFRA_STA.
+   * INFRA_AP means "this record describes a station that joined *our* AP",
+   * which the firmware rejects for a station-mode interface. */
+  r.conn_type = CONNECTION_INFRA_STA;
   r.conn_state = CONN_STATE_PORT_SECURE;
   r.qos = 1;
   r.aid = aid;

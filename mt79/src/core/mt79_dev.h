@@ -156,6 +156,8 @@ struct Device {
   /* Peer STA record index. The firmware refuses to add a second record at an
    * index that is already taken, so each association uses the next slot. */
   uint8_t peer_wcid = 1;
+  /* Last association error, so a user-space tool can report why it failed. */
+  char last_err[96] = {0};
   uint64_t sta_next_retry_us = 0;
   Rx8023Sink sink8023 = nullptr;
   void *sink8023_ctx = nullptr;

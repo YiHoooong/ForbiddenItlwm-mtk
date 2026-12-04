@@ -145,6 +145,7 @@ static void cmd_sta(io_connect_t conn) {
   printf("aid %u  status %u  auth %u/%u  assoc %u/%u  data tx %u rx %u\n", info.aid,
          info.last_status, info.auth_rsp, info.auth_sent, info.assoc_rsp, info.assoc_sent,
          info.tx_data, info.rx_data);
+  if (info.last_err[0] != '\0') printf("error: %s\n", info.last_err);
 }
 
 static void cmd_filters(io_connect_t conn, const char *mode) {

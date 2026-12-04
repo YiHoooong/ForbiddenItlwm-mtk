@@ -110,6 +110,7 @@ typedef struct {
   uint8_t channel;
   uint8_t ssid_len;
   char ssid[33];
+  char last_err[96];
 } mt79_sta_info;
 
 typedef struct {

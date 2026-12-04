@@ -29,8 +29,12 @@
 #include <IOKit/pci/IOPCIDevice.h>
 
 #if MT79_WITH_IO80211
-#include "IO80211Controller.h"
-#include "IO80211Interface.h"
+/* Apple80211.h is the entry point that picks the right IO80211Controller per
+ * target: with AIRPORT_WCL and __IO80211_TARGET=__MAC_26_0 it pulls
+ * macOS26/IO80211ControllerV2.h, whose class carries the twelve virtuals that
+ * the plain IO80211Controller.h lacks. Including the latter directly is what
+ * produced a vtable six slots shorter than the running family. */
+#include "Apple80211.h"
 #endif
 
 #include "mt79_dev.h"
@@ -71,22 +75,39 @@ public:
 #endif
 
 #if MT79_WITH_IO80211
-  /* IO80211 surface. Only the pure virtuals plus the few needed to get an
-   * interface registered are implemented; the rest inherits.
+  /* IO80211 surface, macOS 26 (25G342) shape.
    *
-   * Off by default: the SDK on this machine (MacOSX26.5) produces a vtable six
-   * slots shorter than the runtime IO80211Family of macOS 26.7.3, and the kernel
-   * rejects that at load time ("Malformed vtable"). See docs/MILESTONE2.md. */
-  virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
-  virtual bool configureInterface(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+   * The class we derive from is the one Apple80211.h selects for
+   * __IO80211_TARGET=__MAC_26_0, i.e. include/Airport/macOS26/IO80211ControllerV2.h.
+   * The older include/Airport/IO80211Controller.h (the one the SDK mirrors) is
+   * twelve virtuals short, which is what produced the "Malformed vtable" load
+   * failure: 457 slots against the running family's 463.
+   *
+   * Only the pure virtuals are implemented here -- enough for the kernel to
+   * accept the vtable and for start() to run. The Apple80211 request surface
+   * (scan, associate, keys) is the next milestone. */
   virtual IOReturn getHardwareAddress(IOEthernetAddress *address) APPLE_KEXT_OVERRIDE;
-  virtual SInt32 apple80211Request(unsigned int request, int type, IO80211Interface *interface,
-                                   void *data) APPLE_KEXT_OVERRIDE;
-  virtual SInt32 stopDMA() APPLE_KEXT_OVERRIDE;
-  virtual UInt32 hardwareOutputQueueDepth(IO80211Interface *interface) APPLE_KEXT_OVERRIDE;
-  virtual SInt32 performCountryCodeOperation(IO80211Interface *interface,
-                                             IO80211CountryCodeOp op) APPLE_KEXT_OVERRIDE;
-  virtual SInt32 enableFeature(IO80211FeatureCode code, void *data) APPLE_KEXT_OVERRIDE;
+  virtual bool isCommandProhibited(int command) APPLE_KEXT_OVERRIDE;
+  virtual SInt32 handleCardSpecific(IO80211SkywalkInterface *interface, unsigned long request,
+                                    void *data, bool set) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getDRIVER_VERSION(IO80211SkywalkInterface *interface,
+                                     apple80211_version_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getHARDWARE_VERSION(IO80211SkywalkInterface *interface,
+                                       apple80211_version_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getCARD_CAPABILITIES(IO80211SkywalkInterface *interface,
+                                        apple80211_capability_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getPOWER(IO80211SkywalkInterface *interface,
+                            apple80211_power_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setPOWER(IO80211SkywalkInterface *interface,
+                            apple80211_power_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getCOUNTRY_CODE(IO80211SkywalkInterface *interface,
+                                   apple80211_country_code_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setCOUNTRY_CODE(IO80211SkywalkInterface *interface,
+                                   apple80211_country_code_data *data) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setGET_DEBUG_INFO(IO80211SkywalkInterface *interface,
+                                     apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
+  virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
+  virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
 #endif
 
   /* Shared with the debug user client. */

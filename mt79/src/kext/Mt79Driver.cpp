@@ -193,25 +193,11 @@ bool com_mt79_driver::start(IOService *provider) {
 #endif
 
 #if MT79_WITH_IO80211
-  /* Publish a Wi-Fi interface. Association is not implemented yet, so the
-   * interface exists but stays idle; this is what makes the driver visible to
-   * the networking stack (and to `ioreg -c IO80211Interface`). */
-  /* createInterface() records what it built, so if super::start() already asked
-   * for one we do not build a second. */
-  const bool created_here = (fNetIf == nullptr);
-  if (created_here) fNetIf = createInterface();
-
-  if (!created_here) {
-    fInterface = OSDynamicCast(IO80211Interface, fNetIf);
-    IOLog("MT79: super already created the interface\n");
-  } else if (fNetIf == nullptr || !attachInterface(&fNetIf, true)) {
-    IOLog("MT79: interface attach failed, continuing without IO80211 interface\n");
-    OSSafeReleaseNULL(fNetIf);
-  } else {
-    fInterface = OSDynamicCast(IO80211Interface, fNetIf);
-    fNetIf->registerService();
-    IOLog("MT79: IO80211 interface registered\n");
-  }
+  /* No interface yet: the primary interface has to be an IO80211SkywalkInterface
+   * subclass (Apple's, slot for slot), and building that correctly is the next
+   * milestone. This build exists to answer one question -- does the kernel accept
+   * this vtable at all -- so it loads, brings the radio up, and stops there. */
+  IOLog("MT79: IO80211 controller started without an interface (vtable test build)\n");
 #endif
 
   setProperty("MT79State", "running");
@@ -759,29 +745,8 @@ void com_mt79_driver::updateLinkStatus() {
 #if MT79_WITH_IO80211
 
 /* ------------------------------------------------------------------------ */
-/* IO80211 surface                                                          */
+/* IO80211 surface (macOS 26 shape)                                          */
 /* ------------------------------------------------------------------------ */
-
-IONetworkInterface *com_mt79_driver::createInterface() {
-  auto *interface = new IO80211Interface;
-  if (interface == nullptr) return nullptr;
-  if (!interface->init(this)) {
-    interface->release();
-    return nullptr;
-  }
-  fNetIf = interface; /* so start() can tell whether one already exists */
-  return interface;
-}
-
-bool com_mt79_driver::configureInterface(IONetworkInterface *interface) {
-  if (!super::configureInterface(interface)) return false;
-
-  IONetworkData *data = interface->getNetworkData(kIONetworkStatsKey);
-  if (data == nullptr || data->getSize() != sizeof(IONetworkStats)) {
-    IOLog("MT79: unexpected network stats layout\n");
-  }
-  return true;
-}
 
 IOReturn com_mt79_driver::getHardwareAddress(IOEthernetAddress *address) {
   if (address == nullptr) return kIOReturnBadArgument;
@@ -790,43 +755,111 @@ IOReturn com_mt79_driver::getHardwareAddress(IOEthernetAddress *address) {
   return kIOReturnSuccess;
 }
 
-/* Everything the Airport stack asks for lands here. Association, scan results
- * and key installation are milestone 2 work; until then报告 unsupported so the
- * UI degrades instead of hanging. */
-SInt32 com_mt79_driver::apple80211Request(unsigned int request, int type, IO80211Interface *interface,
-                                          void *data) {
-  (void)request;
-  (void)type;
+/* Commands the Airport stack must not send to a driver that has no offload for
+ * them yet. Returning false means "allowed", which for a card that implements
+ * none of the special ones is harmless: they would come back unsupported. */
+bool com_mt79_driver::isCommandProhibited(int command) {
+  (void)command;
+  return false;
+}
+
+/* The catch-all for requests without a dedicated virtual. Everything the UI
+ * needs (scan, associate, keys) arrives here or through the typed getters below;
+ * until the Apple80211 layer is written they answer "unsupported" so the UI
+ * degrades instead of hanging. */
+SInt32 com_mt79_driver::handleCardSpecific(IO80211SkywalkInterface *interface, unsigned long request,
+                                           void *data, bool set) {
   (void)interface;
+  (void)request;
   (void)data;
+  (void)set;
   return kIOReturnUnsupported;
 }
 
-SInt32 com_mt79_driver::stopDMA() {
-  if (fDev != nullptr) fDev->shutdown();
+IOReturn com_mt79_driver::getDRIVER_VERSION(IO80211SkywalkInterface *interface,
+                                            apple80211_version_data *data) {
+  (void)interface;
+  if (data == nullptr) return kIOReturnBadArgument;
+  memset(data, 0, sizeof(*data));
+  const char kVersion[] = "mt79-0.1";
+  data->string_len = sizeof(kVersion) - 1;
+  memcpy(data->string, kVersion, data->string_len);
   return kIOReturnSuccess;
 }
 
-UInt32 com_mt79_driver::hardwareOutputQueueDepth(IO80211Interface *interface) {
+IOReturn com_mt79_driver::getHARDWARE_VERSION(IO80211SkywalkInterface *interface,
+                                             apple80211_version_data *data) {
   (void)interface;
-  if (fDev == nullptr) return 0;
-  /* One free descriptor less than the ring: the same rule the TX path uses. */
-  uint32_t used = (fDev->tx_data.head + fDev->tx_data.count - fDev->tx_data.tail) % fDev->tx_data.count;
-  return (used + 1 < fDev->tx_data.count) ? (fDev->tx_data.count - used - 1) : 0;
+  if (data == nullptr) return kIOReturnBadArgument;
+  memset(data, 0, sizeof(*data));
+  const char kHardware[] = "MT7922";
+  data->string_len = sizeof(kHardware) - 1;
+  memcpy(data->string, kHardware, data->string_len);
+  return kIOReturnSuccess;
 }
 
-SInt32 com_mt79_driver::performCountryCodeOperation(IO80211Interface *interface,
-                                                    IO80211CountryCodeOp op) {
+/* Only the bits that are true: no 802.11k reporting, no monitor mode, no wowlan.
+ * Claiming a capability the driver does not have makes airportd send frames that
+ * never get answered. */
+IOReturn com_mt79_driver::getCARD_CAPABILITIES(IO80211SkywalkInterface *interface,
+                                               apple80211_capability_data *data) {
   (void)interface;
-  (void)op;
-  return kIOReturnSuccess; /* country is fixed to US by the MCU channel domain */
+  if (data == nullptr) return kIOReturnBadArgument;
+  memset(data, 0, sizeof(*data));
+  data->capabilities[0] = 0;
+  return kIOReturnSuccess;
 }
 
-SInt32 com_mt79_driver::enableFeature(IO80211FeatureCode code, void *data) {
-  (void)code;
+IOReturn com_mt79_driver::getPOWER(IO80211SkywalkInterface *interface,
+                                   apple80211_power_data *data) {
+  (void)interface;
+  if (data == nullptr) return kIOReturnBadArgument;
+  memset(data, 0, sizeof(*data));
+  data->num_radios = 1;
+  data->power_state[0] = (fDev != nullptr && fDev->dma_running) ? 1 : 0;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::setPOWER(IO80211SkywalkInterface *interface,
+                                   apple80211_power_data *data) {
+  (void)interface;
+  if (data == nullptr || data->num_radios < 1) return kIOReturnBadArgument;
+  /* The radio is either down (stop the core) or up (start it). Power saving is
+   * the firmware's job; this only mirrors the switch. */
+  if (data->power_state[0] == 0) {
+    if (fDev != nullptr && fDev->dma_running) stopCore();
+  } else if (fDev != nullptr && !fDev->dma_running) {
+    if (!startCore()) return kIOReturnError;
+  }
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::getCOUNTRY_CODE(IO80211SkywalkInterface *interface,
+                                          apple80211_country_code_data *data) {
+  (void)interface;
+  if (data == nullptr) return kIOReturnBadArgument;
+  memset(data, 0, sizeof(*data));
+  memcpy(data->cc, "US", 2); /* fixed by the MCU channel domain */
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::setCOUNTRY_CODE(IO80211SkywalkInterface *interface,
+                                          apple80211_country_code_data *data) {
+  (void)interface;
+  (void)data;
+  return kIOReturnUnsupported; /* one domain, set at boot */
+}
+
+IOReturn com_mt79_driver::setGET_DEBUG_INFO(IO80211SkywalkInterface *interface,
+                                            apple80211_debug_command *data) {
+  (void)interface;
   (void)data;
   return kIOReturnUnsupported;
 }
+
+CCLogStream *com_mt79_driver::getLogger() const { return nullptr; }
+
+CommonFaultReporter *com_mt79_driver::getFaultReporterFromDriver() { return nullptr; }
 
 #endif /* MT79_WITH_IO80211 */
 

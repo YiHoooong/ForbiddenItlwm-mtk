@@ -52,22 +52,29 @@ clean:
 # "#if !KERNEL". No Xcode or KDK install is required.
 SDK            ?= $(shell xcrun --show-sdk-path 2>/dev/null || echo /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk)
 KERNEL_HEADERS := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
+# MacKernelSDK (https://github.com/acidanthera/MacKernelSDK): a complete, fixed
+# set of kernel headers. Needed for the IO80211 build only -- Apple's private
+# IO80211 headers expect the newer IONetworkingFamily that ships there, not the
+# one inside the CommandLineTools SDK.
+MKS            ?= ../../MacKernelSDK
 KEXT_BUNDLE    := MT79.kext
 KEXT_BIN       := $(KEXT_BUNDLE)/Contents/MacOS/MT79
 KEXT_SRC       := $(wildcard src/kext/*.cpp) $(BUILD)/gen/Mt79FirmwareBlob.cpp
-# IO80211 private headers live in the parent repo (include/Airport). Keep
-# __PRIVATE_SPI__ undefined: it makes IO80211Controller.h declare an override
-# for IONetworkController::outputStart, which this SDK does not declare.
-# Off by default: the local SDK (MacOSX26.5) produces a vtable six slots shorter
-# than the runtime IO80211Family (26.7.3) and the kernel refuses to load that.
-# Build with `make kext IO80211=1` once a matching SDK is available.
+# IO80211 (Airport) interface: the ForbiddenItlwm route. Subclasses
+# IO80211Controller, which is what the system's Wi-Fi UI and, later, AWDL/AirDrop
+# need. The class definition must come from Apple80211.h + the macOS26 header
+# set: the plain IO80211Controller.h is twelve virtuals short of the running
+# family (25G342 has 463 slots) and the kernel rejects the vtable at load time.
+# Still needs a reboot test before it is on by default.
 IO80211        ?= 0
 # Ethernet interface (IOEthernetController): public API, loads on this system.
 NETIF          ?= 1
 ifeq ($(IO80211),1)
-IO80211_INC    := -I../include/Airport -I../include
+NETIF          := 0
+IO80211_INC    := -isystem ../include -iquote ../include/Airport -iquote ../include/Airport/macOS26
 IO80211_DEFS   := -DMT79_WITH_IO80211=1 -D__IO80211_TARGET=__MAC_26_0 -DAIRPORT \
-                  -DAIRPORT_WCL -DAIRPORT_VTD -DIO80211FAMILY_V2 -DIEEE80211_STA_ONLY
+                  -DAIRPORT_WCL -DAIRPORT_VTD -DIO80211FAMILY_V2 -DIEEE80211_STA_ONLY \
+                  -D__PRIVATE_SPI__
 else
 IO80211_INC    :=
 IO80211_DEFS   := -DMT79_WITH_IO80211=0
@@ -78,12 +85,22 @@ NETIF_DEFS     := -DMT79_WITH_NETIF=1
 else
 NETIF_DEFS     := -DMT79_WITH_NETIF=0
 endif
+
+# The IO80211 build compiles against MacKernelSDK instead of the SDK's
+# Kernel.framework: same compiler, different (complete) header set.
+ifeq ($(IO80211),1)
+KEXT_SYSFLAGS  := -nostdinc -nostdinc++ -I$(MKS)/Headers
+KEXT_LDFLAGS   := -L$(MKS)/Library/x86_64 -lcc_kext
+else
+KEXT_SYSFLAGS  := -isysroot $(SDK) -I$(KERNEL_HEADERS)
+KEXT_LDFLAGS   := -isysroot $(SDK) -L$(SDK)/usr/lib
+endif
+
 KEXT_CXXFLAGS  := $(CXXSTD) -O2 -Wall -Wextra -Wno-unused-parameter \
                   -Wno-inconsistent-missing-override -Wno-deprecated-declarations \
                   -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-common -nostdinc++ \
                   -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 $(IO80211_DEFS) $(NETIF_DEFS) \
-                  -MMD -MP -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC) \
-                  -I$(KERNEL_HEADERS)
+                  -MMD -MP $(KEXT_SYSFLAGS) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC)
 
 kext: host-info firmware-blob
 	@mkdir -p $(BUILD)/kext $(KEXT_BUNDLE)/Contents/MacOS $(KEXT_BUNDLE)/Contents/Resources/firmware
@@ -93,8 +110,8 @@ kext: host-info firmware-blob
 	  $(CXX) $(KEXT_CXXFLAGS) -c $$f -o $$out; \
 	done
 	@echo "  LINK $(KEXT_BIN)"
-	$(CXX) -mkernel -fapple-kext -nostdlib -r -Wl,-kext -isysroot $(SDK) \
-	  $(BUILD)/kext/*.o -o $(KEXT_BIN) -L$(SDK)/usr/lib -lkmodc++ -lkmod
+	$(CXX) -mkernel -fapple-kext -nostdlib -r -Wl,-kext $(KEXT_LDFLAGS) \
+	  $(BUILD)/kext/*.o -o $(KEXT_BIN) -lkmodc++ -lkmod
 	@cp kext/Info.plist $(KEXT_BUNDLE)/Contents/Info.plist
 	@if [ "$(IO80211)" != "1" ]; then \
 	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IO80211Family" \

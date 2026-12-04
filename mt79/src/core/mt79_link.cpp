@@ -28,7 +28,7 @@ bool is_from(const uint8_t *frame, const uint8_t addr[6]) {
 
 } // namespace
 
-bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err) {
+bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool force) {
   if (!dma_running || !mac_set) {
     set_err(err, "device not ready");
     return false;
@@ -52,7 +52,7 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err) {
     begin_scan(300, true);
     return false;
   }
-  if (found->privacy) {
+  if (found->privacy && !force) {
     set_err(err, "network is encrypted (WPA2 not implemented yet)");
     return false;
   }

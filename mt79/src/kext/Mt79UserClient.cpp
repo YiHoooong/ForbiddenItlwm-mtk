@@ -237,7 +237,10 @@ IOReturn com_mt79_userclient::externalMethod(uint32_t selector, IOExternalMethod
       auto *out = static_cast<mt79_u32_out *>(args->structureOutput);
       const uint8_t n = (in->ssid_len > 32) ? 32 : in->ssid_len;
       mt79::Str err;
-      out->value = dev->sta_connect(reinterpret_cast<const uint8_t *>(in->ssid), n, &err) ? 1 : 0;
+      out->value = dev->sta_connect(reinterpret_cast<const uint8_t *>(in->ssid), n, &err,
+                                    (in->flags & 1u) != 0)
+                       ? 1
+                       : 0;
       if (out->value == 0) IOLog("MT79: connect failed: %s\n", err.c_str());
       break;
     }

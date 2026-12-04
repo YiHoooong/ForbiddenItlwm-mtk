@@ -89,7 +89,8 @@ typedef struct {
 
 typedef struct {
   uint8_t ssid_len;
-  uint8_t pad[3];
+  uint8_t flags; /* bit0 = force: try even if the AP advertises RSN/WPA */
+  uint8_t pad[2];
   char ssid[33];
 } mt79_connect_in;
 

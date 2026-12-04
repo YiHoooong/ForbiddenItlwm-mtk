@@ -190,7 +190,7 @@ struct Device {
   bool send_probe_request();
 
   /* Station association (open networks). */
-  bool sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err);
+  bool sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool force = false);
   bool sta_send_data(const uint8_t *eth, uint32_t len);
   void set_data_sink(Rx8023Sink sink, void *ctx) {
     sink8023 = sink;

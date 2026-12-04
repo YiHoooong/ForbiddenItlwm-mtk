@@ -521,6 +521,10 @@ void com_mt79_driver::publishStats() {
    * "association in progress" without the user client. */
   setProperty("MT79StaState", static_cast<uint32_t>(fDev->sta.state), 32);
   setProperty("MT79StaAid", static_cast<uint32_t>(fDev->sta.aid), 32);
+  /* The AP's answer, whatever it is: a rejection status is diagnostic gold. */
+  setProperty("MT79StaStatus", static_cast<uint32_t>(fDev->sta.last_status), 32);
+  setProperty("MT79StaAuth", fDev->sta.auth_rsp, 32);
+  setProperty("MT79StaAssoc", fDev->sta.assoc_rsp, 32);
   setProperty("MT79StaRssi", static_cast<uint32_t>(static_cast<uint8_t>(fDev->sta.rssi)), 32);
   setProperty("MT79StaTx", fDev->sta.tx_data, 32);
   setProperty("MT79StaRx", fDev->sta.rx_data, 32);

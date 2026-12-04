@@ -113,9 +113,10 @@ static void cmd_scan(io_connect_t conn, const char *dwell, uint32_t full) {
          kr == KERN_SUCCESS ? "ok" : "failed");
 }
 
-static void cmd_connect(io_connect_t conn, const char *ssid) {
+static void cmd_connect(io_connect_t conn, const char *ssid, uint32_t force) {
   mt79_connect_in in;
   memset(&in, 0, sizeof(in));
+  in.flags = (uint8_t)(force ? 1 : 0);
   const size_t n = strlen(ssid);
   in.ssid_len = (uint8_t)(n > 32 ? 32 : n);
   memcpy(in.ssid, ssid, in.ssid_len);
@@ -123,7 +124,8 @@ static void cmd_connect(io_connect_t conn, const char *ssid) {
   size_t sz = sizeof(out);
   const kern_return_t kr =
       IOConnectCallStructMethod(conn, MT79_UC_CONNECT, &in, sizeof(in), &out, &sz);
-  printf("connect \"%s\": %s\n", ssid, (kr == KERN_SUCCESS && out.value) ? "started" : "FAILED");
+  printf("connect \"%s\"%s: %s\n", ssid, force ? " (forced)" : "",
+         (kr == KERN_SUCCESS && out.value) ? "started" : "FAILED");
 }
 
 static void cmd_sta(io_connect_t conn) {
@@ -189,7 +191,9 @@ int main(int argc, char **argv) {
         IOConnectCallStructMethod(conn, MT79_UC_SNIFFER, &in, sizeof(in), &out, &sz);
     printf("sniffer %u: %s\n", in.enable, (kr == KERN_SUCCESS && out.value) ? "ok" : "failed");
   } else if (strcmp(cmd, "connect") == 0 && argc >= 3) {
-    cmd_connect(conn, argv[2]);
+    cmd_connect(conn, argv[2], 0);
+  } else if (strcmp(cmd, "connect!") == 0 && argc >= 3) {
+    cmd_connect(conn, argv[2], 1);
   } else if (strcmp(cmd, "sta") == 0) {
     cmd_sta(conn);
   } else if (strcmp(cmd, "aps") == 0) {

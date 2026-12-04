@@ -160,6 +160,7 @@ struct Device {
   char last_err[96] = {0};
   char sta_rsp_hex[100] = {0}; /* raw bytes of the last response we parsed */
   uint32_t sta_rsp_len = 0;
+  uint32_t program_tries = 0; /* how many attempts the BSS/peer programming took */
   uint64_t sta_next_retry_us = 0;
   Rx8023Sink sink8023 = nullptr;
   void *sink8023_ctx = nullptr;

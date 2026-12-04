@@ -537,6 +537,7 @@ void com_mt79_driver::publishStats() {
   setProperty("MT79StaAssoc", fDev->sta.assoc_rsp, 32);
   setProperty("MT79StaRspLen", fDev->sta_rsp_len, 32);
   setProperty("MT79Eapol", fDev->sta.eapol_rx, 32);
+  setProperty("MT79ProgramTries", fDev->program_tries, 32);
   if (fDev->sta_rsp_hex[0] != '\0') setProperty("MT79StaRsp", fDev->sta_rsp_hex);
   setProperty("MT79StaRssi", static_cast<uint32_t>(static_cast<uint8_t>(fDev->sta.rssi)), 32);
   setProperty("MT79StaTx", fDev->sta.tx_data, 32);

@@ -10,6 +10,9 @@
 #include "mt79_sta.h"
 
 #include <string.h>
+#ifdef MT79_DEBUG_STA
+#include <stdio.h>
+#endif
 
 namespace mt79 {
 
@@ -86,8 +89,16 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
   sta_cfg.width_mhz = (ch <= 14) ? 20 : 20;
   sta.rssi = found->rssi;
 
-  Str e2;
-  if (!set_channel(ch, sta_cfg.width_mhz, &e2)) return fail("retune failed");
+  /* Retune first, then give the firmware a moment: a BSS/peer update issued
+   * while the channel switch is still settling is refused (UNI 0x00010003), and
+   * that is exactly what made the first association after boot fail while the
+   * second one worked. */
+  const bool retune = (ch != channel) || (sta_cfg.width_mhz != width_mhz);
+  if (retune) {
+    Str e2;
+    if (!set_channel(ch, sta_cfg.width_mhz, &e2)) return fail("retune failed");
+    hal.sleep_ms(200);
+  }
 
   /* The firmware will not transmit a unicast management frame to a peer it has
    * no record for: BSS + peer STA records have to exist before the first
@@ -97,9 +108,10 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
      * be reproducible (it succeeds on the next try), so allow a couple of
      * attempts before declaring the association impossible. */
     bool programmed = false;
-    for (int attempt = 1; attempt <= 3 && !programmed; attempt++) {
+    for (int attempt = 1; attempt <= 4 && !programmed; attempt++) {
       programmed = sta_program_bss();
-      if (!programmed && attempt < 3) hal.sleep_ms(20);
+      program_tries = static_cast<uint32_t>(attempt);
+      if (!programmed && attempt < 4) hal.sleep_ms(150);
     }
     if (!programmed) return fail("BSS/peer record programming failed");
   }

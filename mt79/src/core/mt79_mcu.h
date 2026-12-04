@@ -383,6 +383,26 @@ inline McuStaRecBasic mcu_make_sta_rec_broadcast() {
   return r;
 }
 
+/* A peer STA record for the AP we associated with. `wcid` 1 is the first slot
+ * available to a client; the broadcast record already occupies 0. */
+inline McuStaRecBasic mcu_make_sta_rec_peer(uint8_t wcid, const uint8_t addr[6], uint16_t aid) {
+  McuStaRecBasic r{};
+  r.bss_idx = 0;
+  r.wlan_idx_lo = wcid;
+  r.tlv_num = 1;
+  r.is_tlv_append = 1;
+  r.muar_idx = 0;
+  r.tag = STA_REC_BASIC;
+  r.len = 20;
+  r.conn_type = CONNECTION_INFRA_AP;
+  r.conn_state = CONN_STATE_PORT_SECURE;
+  r.qos = 1;
+  r.aid = aid;
+  memcpy(r.peer_addr, addr, 6);
+  r.extra_info = EXTRA_INFO_VER | EXTRA_INFO_NEW;
+  return r;
+}
+
 /* Channel domain: header + 4-byte-per-channel entries. Returns bytes written. */
 uint32_t mcu_chan_domain(uint8_t *buf, uint32_t cap, const char alpha2[2], uint8_t bw_2g,
                          uint8_t bw_5g, const uint8_t *chans_2g, uint32_t n_2g,

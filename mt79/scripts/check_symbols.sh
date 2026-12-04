@@ -33,7 +33,7 @@ nm -gU "$KERNEL" | awk '{print $3}' | grep '^_' | sort -u > "$TMP/kernel"
 #   IO80211*             -> com.apple.iokit.IO80211Family
 #   IONetworkController  -> com.apple.iokit.IONetworkFamily
 #   IOEthernet*          -> com.apple.iokit.IONetworkFamily
-FAMILY_RE='IOPCIDevice|IO80211|IONetworkController|IOEthernet'
+FAMILY_RE='IOPCIDevice|IO80211|IONetworkController|IOEthernet|gIONetworkFilterGroup'
 grep -Ev "$FAMILY_RE" "$TMP/undef" > "$TMP/undef_kernel"
 
 comm -23 "$TMP/undef_kernel" "$TMP/kernel" > "$TMP/missing"

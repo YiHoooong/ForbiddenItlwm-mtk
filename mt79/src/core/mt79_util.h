@@ -40,6 +40,12 @@ struct Str {
     while (*s) ch(*s++);
   }
 
+  /* Length-bounded: SSIDs are byte strings, not necessarily NUL terminated. */
+  void add(const char *s, uint32_t n) {
+    if (s == nullptr) return;
+    for (uint32_t i = 0; i < n; i++) ch(s[i]);
+  }
+
   void hex(uint32_t v, unsigned digits = 8) {
     static const char kDigits[] = "0123456789abcdef";
     add("0x");

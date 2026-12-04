@@ -106,10 +106,43 @@ static void cmd_channel(io_connect_t conn, const char *ch, const char *width) {
          (kr == KERN_SUCCESS && out.value) ? "ok" : "FAILED");
 }
 
-static void cmd_scan(io_connect_t conn, const char *dwell) {
-  mt79_scan_in in = {dwell ? parse_u32(dwell) : 400};
+static void cmd_scan(io_connect_t conn, const char *dwell, uint32_t full) {
+  mt79_scan_in in = {dwell ? parse_u32(dwell) : 400, full};
   const kern_return_t kr = IOConnectCallStructMethod(conn, MT79_UC_SCAN, &in, sizeof(in), NULL, NULL);
-  printf("scan started (dwell %u ms): %s\n", in.dwell_ms, kr == KERN_SUCCESS ? "ok" : "failed");
+  printf("%s scan started (dwell %u ms): %s\n", full ? "full" : "parking", in.dwell_ms,
+         kr == KERN_SUCCESS ? "ok" : "failed");
+}
+
+static void cmd_connect(io_connect_t conn, const char *ssid) {
+  mt79_connect_in in;
+  memset(&in, 0, sizeof(in));
+  const size_t n = strlen(ssid);
+  in.ssid_len = (uint8_t)(n > 32 ? 32 : n);
+  memcpy(in.ssid, ssid, in.ssid_len);
+  mt79_u32_out out = {0};
+  size_t sz = sizeof(out);
+  const kern_return_t kr =
+      IOConnectCallStructMethod(conn, MT79_UC_CONNECT, &in, sizeof(in), &out, &sz);
+  printf("connect \"%s\": %s\n", ssid, (kr == KERN_SUCCESS && out.value) ? "started" : "FAILED");
+}
+
+static void cmd_sta(io_connect_t conn) {
+  static const char *kState[] = {"idle", "auth", "assoc", "linked", "failed"};
+  mt79_sta_info info;
+  size_t sz = sizeof(info);
+  const kern_return_t kr =
+      IOConnectCallStructMethod(conn, MT79_UC_STA, NULL, 0, &info, &sz);
+  if (kr != KERN_SUCCESS) {
+    fprintf(stderr, "sta query failed: 0x%08x\n", kr);
+    return;
+  }
+  const char *state = (info.state <= 4) ? kState[info.state] : "?";
+  printf("state %s  ssid \"%.*s\"  bssid %02x:%02x:%02x:%02x:%02x:%02x  ch %u  rssi %d\n",
+         state, info.ssid_len, info.ssid, info.bssid[0], info.bssid[1], info.bssid[2],
+         info.bssid[3], info.bssid[4], info.bssid[5], info.channel, info.rssi);
+  printf("aid %u  status %u  auth %u/%u  assoc %u/%u  data tx %u rx %u\n", info.aid,
+         info.last_status, info.auth_rsp, info.auth_sent, info.assoc_rsp, info.assoc_sent,
+         info.tx_data, info.rx_data);
 }
 
 static void cmd_filters(io_connect_t conn, const char *mode) {
@@ -122,7 +155,7 @@ static void cmd_filters(io_connect_t conn, const char *mode) {
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
-            "usage: %s stats|rd <addr>|wr <addr> <val>|ch <ch> <width>|scan [ms]|probe|sniffer 0|1|filters 0|1\n",
+            "usage: %s stats|aps|rd <addr>|wr <addr> <val>|ch <ch> <width>|scan [ms]|probe|sniffer 0|1|filters 0|1\n",
             argv[0]);
     return 1;
   }
@@ -139,7 +172,9 @@ int main(int argc, char **argv) {
   } else if (strcmp(cmd, "ch") == 0 && argc >= 4) {
     cmd_channel(conn, argv[2], argv[3]);
   } else if (strcmp(cmd, "scan") == 0) {
-    cmd_scan(conn, argc >= 3 ? argv[2] : NULL);
+    cmd_scan(conn, argc >= 3 ? argv[2] : NULL, 0);
+  } else if (strcmp(cmd, "scanfull") == 0) {
+    cmd_scan(conn, argc >= 3 ? argv[2] : NULL, 1);
   } else if (strcmp(cmd, "probe") == 0) {
     mt79_u32_out out = {0};
     size_t sz = sizeof(out);
@@ -153,6 +188,28 @@ int main(int argc, char **argv) {
     const kern_return_t kr =
         IOConnectCallStructMethod(conn, MT79_UC_SNIFFER, &in, sizeof(in), &out, &sz);
     printf("sniffer %u: %s\n", in.enable, (kr == KERN_SUCCESS && out.value) ? "ok" : "failed");
+  } else if (strcmp(cmd, "connect") == 0 && argc >= 3) {
+    cmd_connect(conn, argv[2]);
+  } else if (strcmp(cmd, "sta") == 0) {
+    cmd_sta(conn);
+  } else if (strcmp(cmd, "aps") == 0) {
+    static mt79_bss_list list;
+    size_t sz = sizeof(list);
+    const kern_return_t kr =
+        IOConnectCallStructMethod(conn, MT79_UC_BSS, NULL, 0, &list, &sz);
+    if (kr != KERN_SUCCESS) {
+      fprintf(stderr, "bss query failed: 0x%08x\n", kr);
+    } else {
+      printf("%-18s %-24s %3s %5s %5s %6s\n", "BSSID", "SSID", "ch", "rssi", "sec", "frames");
+      for (uint32_t i = 0; i < list.count; i++) {
+        const mt79_bss_entry *e = &list.entries[i];
+        printf("%02x:%02x:%02x:%02x:%02x:%02x  %-24.24s %3u %4d  %4s %6u\n", e->bssid[0],
+               e->bssid[1], e->bssid[2], e->bssid[3], e->bssid[4], e->bssid[5],
+               e->ssid_len ? e->ssid : "<hidden>", e->channel, e->rssi,
+               e->privacy ? "yes" : "open", e->beacons);
+      }
+      printf("%u BSS\n", list.count);
+    }
   } else if (strcmp(cmd, "filters") == 0 && argc >= 3) {
     cmd_filters(conn, argv[2]);
   } else {

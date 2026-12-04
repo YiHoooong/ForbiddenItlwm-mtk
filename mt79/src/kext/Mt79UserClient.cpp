@@ -95,7 +95,7 @@ IOReturn com_mt79_userclient::externalMethod(uint32_t selector, IOExternalMethod
         break;
       }
       const auto *in = static_cast<const mt79_scan_in *>(args->structureInput);
-      dev->begin_scan(in->dwell_ms);
+      dev->begin_scan(in->dwell_ms, in->full != 0);
       break;
     }
     case MT79_UC_FILTERS: {
@@ -199,6 +199,69 @@ IOReturn com_mt79_userclient::externalMethod(uint32_t selector, IOExternalMethod
       const auto *in = static_cast<const mt79_sniffer_in *>(args->structureInput);
       auto *out = static_cast<mt79_u32_out *>(args->structureOutput);
       out->value = dev->set_sniffer(in->enable != 0) ? 1 : 0;
+      break;
+    }
+    case MT79_UC_BSS: {
+      if (args->structureOutputSize < sizeof(mt79_bss_list)) {
+        ret = kIOReturnBadArgument;
+        break;
+      }
+      auto *list = static_cast<mt79_bss_list *>(args->structureOutput);
+      memset(list, 0, sizeof(*list));
+      list->capacity = MT79_IOCTL_MAX_BSS;
+      const uint32_t n = (dev->bss.count < MT79_IOCTL_MAX_BSS) ? dev->bss.count
+                                                               : MT79_IOCTL_MAX_BSS;
+      list->count = n;
+      for (uint32_t i = 0; i < n; i++) {
+        const mt79::BssEntry &src = dev->bss.entries[i];
+        mt79_bss_entry &dst = list->entries[i];
+        memcpy(dst.bssid, src.bssid, 6);
+        dst.ssid_len = src.ssid_len;
+        memcpy(dst.ssid, src.ssid, sizeof(dst.ssid));
+        dst.ssid[sizeof(dst.ssid) - 1] = '\0';
+        dst.channel = src.channel;
+        dst.rssi = src.rssi;
+        dst.capability = src.capability;
+        dst.privacy = src.privacy ? 1 : 0;
+        dst.beacons = src.beacons;
+      }
+      break;
+    }
+    case MT79_UC_CONNECT: {
+      if (args->structureInputSize < sizeof(mt79_connect_in) ||
+          args->structureOutputSize < sizeof(mt79_u32_out)) {
+        ret = kIOReturnBadArgument;
+        break;
+      }
+      const auto *in = static_cast<const mt79_connect_in *>(args->structureInput);
+      auto *out = static_cast<mt79_u32_out *>(args->structureOutput);
+      const uint8_t n = (in->ssid_len > 32) ? 32 : in->ssid_len;
+      mt79::Str err;
+      out->value = dev->sta_connect(reinterpret_cast<const uint8_t *>(in->ssid), n, &err) ? 1 : 0;
+      if (out->value == 0) IOLog("MT79: connect failed: %s\n", err.c_str());
+      break;
+    }
+    case MT79_UC_STA: {
+      if (args->structureOutputSize < sizeof(mt79_sta_info)) {
+        ret = kIOReturnBadArgument;
+        break;
+      }
+      auto *info = static_cast<mt79_sta_info *>(args->structureOutput);
+      memset(info, 0, sizeof(*info));
+      info->state = static_cast<uint32_t>(dev->sta.state);
+      info->aid = dev->sta.aid;
+      info->last_status = dev->sta.last_status;
+      info->auth_sent = dev->sta.auth_sent;
+      info->auth_rsp = dev->sta.auth_rsp;
+      info->assoc_sent = dev->sta.assoc_sent;
+      info->assoc_rsp = dev->sta.assoc_rsp;
+      info->tx_data = dev->sta.tx_data;
+      info->rx_data = dev->sta.rx_data;
+      info->rssi = dev->sta.rssi;
+      memcpy(info->bssid, dev->sta_cfg.bssid, 6);
+      info->channel = dev->sta_cfg.channel;
+      info->ssid_len = dev->sta_cfg.ssid_len;
+      memcpy(info->ssid, dev->sta_cfg.ssid, sizeof(info->ssid));
       break;
     }
     default:

@@ -8,9 +8,10 @@
  *   - time (mach_absolute_time) and logging (IOLog);
  *   - the polling work loop that drains the WFDMA rings.
  *
- * Milestone 1 does not register an IO80211 interface yet: it proves the
- * hardware path (firmware boot, rings, tune, raw 802.11 TX/RX) and reports
- * what it sees through the IORegistry and the kernel log.
+ * The interface is an IOEthernetController, not an IO80211Controller: the
+ * Airport family's vtable does not match this SDK (see docs/MILESTONE2.md),
+ * while the Ethernet one is public API and loads fine. The cost is that macOS
+ * sees a plain Ethernet port; the gain is a working data path today.
  */
 #ifndef MT79_DRIVER_HPP
 #define MT79_DRIVER_HPP
@@ -21,9 +22,10 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/network/IOEthernetController.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/network/IOEthernetController.h>
+#include <IOKit/network/IOEthernetInterface.h>
+#include <IOKit/network/IOOutputQueue.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
 #if MT79_WITH_IO80211
@@ -35,6 +37,8 @@
 
 #if MT79_WITH_IO80211
 class com_mt79_driver : public IO80211Controller {
+#elif MT79_WITH_NETIF
+class com_mt79_driver : public IOEthernetController {
 #else
 class com_mt79_driver : public IOService {
 #endif
@@ -49,6 +53,18 @@ public:
   virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                                  OSDictionary *properties,
                                  IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  /* IOEthernetController surface. */
+  virtual UInt32 outputPacket(mbuf_t packet, void *param) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getHardwareAddress(IOEthernetAddress *address) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getPacketFilters(const OSSymbol *group, UInt32 *filters) const APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
+#endif
 
 #if MT79_WITH_IO80211
   /* IO80211 surface. Only the pure virtuals plus the few needed to get an
@@ -93,13 +109,25 @@ private:
 
   static void timerTrampoline(OSObject *owner, IOTimerEventSource *sender);
   static void rxTrampoline(void *ctx, const mt79::RxFrame &frame);
+  static void rx8023Trampoline(void *ctx, const uint8_t *frame, uint32_t len);
   void timerFired();
   void onFrame(const mt79::RxFrame &frame);
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  void updateLinkStatus();
+#endif
   void publishStats();
 
-#if MT79_WITH_IO80211
+#if MT79_WITH_IO80211 || MT79_WITH_NETIF
   IONetworkInterface *fNetIf = nullptr;
+#endif
+#if MT79_WITH_IO80211
   IO80211Interface *fInterface = nullptr;
+#endif
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  bool fLinkUp = false;
+  uint32_t fRxUp = 0;
+  uint32_t fTxDown = 0;
+  uint32_t fTxDropped = 0;
 #endif
   IOPCIDevice *fProvider = nullptr;
   IOMemoryMap *fBarMap = nullptr;

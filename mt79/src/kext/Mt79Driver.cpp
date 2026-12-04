@@ -2,6 +2,8 @@
 #include "Mt79Driver.hpp"
 #include "Mt79UserClient.hpp"
 
+#include <sys/mbuf.h>
+
 #include "Mt79FwBlob.h"
 
 #include <kern/clock.h>
@@ -9,12 +11,16 @@
 
 #if MT79_WITH_IO80211
 #define super IO80211Controller
+#elif MT79_WITH_NETIF
+#define super IOEthernetController
 #else
 #define super IOService
 #endif
 
 #if MT79_WITH_IO80211
 OSDefineMetaClassAndStructors(com_mt79_driver, IO80211Controller)
+#elif MT79_WITH_NETIF
+OSDefineMetaClassAndStructors(com_mt79_driver, IOEthernetController)
 #else
 OSDefineMetaClassAndStructors(com_mt79_driver, IOService)
 #endif
@@ -156,6 +162,27 @@ bool com_mt79_driver::start(IOService *provider) {
   fStartTime = nowMicros();
   armTimer(fPollIntervalMs);
 
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  /* Publish an Ethernet interface. macOS treats this card as a wired port; the
+   * 802.11 association underneath is ours. */
+  {
+    auto *iface = new IOEthernetInterface;
+    if (iface != nullptr && iface->init(this)) {
+      fNetIf = iface;
+      if (attachInterface(&fNetIf, true)) {
+        fNetIf->registerService();
+        IOLog("MT79: ethernet interface registered\n");
+      } else {
+        IOLog("MT79: attachInterface failed\n");
+        OSSafeReleaseNULL(fNetIf);
+      }
+    } else {
+      IOLog("MT79: IOEthernetInterface init failed\n");
+      if (iface != nullptr) iface->release();
+    }
+  }
+#endif
+
 #if MT79_WITH_IO80211
   /* Publish a Wi-Fi interface. Association is not implemented yet, so the
    * interface exists but stays idle; this is what makes the driver visible to
@@ -186,11 +213,13 @@ bool com_mt79_driver::start(IOService *provider) {
 
 void com_mt79_driver::stop(IOService *provider) {
   if (fTimer != nullptr) fTimer->cancelTimeout();
-#if MT79_WITH_IO80211
+#if MT79_WITH_IO80211 || MT79_WITH_NETIF
   if (fNetIf != nullptr) {
     detachInterface(fNetIf, true);
     OSSafeReleaseNULL(fNetIf);
+#if MT79_WITH_IO80211
     fInterface = nullptr;
+#endif
   }
 #endif
   stopCore();
@@ -361,6 +390,11 @@ bool com_mt79_driver::startCore() {
   }
   IOLog("MT79: bring-up took %llu ms\n", (unsigned long long)((nowMicros() - t0) / 1000));
 
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  /* Data frames the core translates to 802.3 go straight up the stack. */
+  fDev->set_data_sink(&com_mt79_driver::rx8023Trampoline, this);
+#endif
+
   setProperty("MT79ChipId", fDev->chip_id, 32);
   setProperty("MT79HwRev", fDev->hw_rev, 32);
   setProperty("MT79Channel", static_cast<uint32_t>(fDev->channel), 32);
@@ -397,6 +431,9 @@ void com_mt79_driver::timerFired() {
   fPollRuns++;
   const bool publish = ((fPollRuns & 0xffu) == 0);
   if (publish) publishStats();
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  updateLinkStatus();
+#endif
   if (fLock != nullptr) IOLockUnlock(fLock);
 
   armTimer(fPollIntervalMs);
@@ -468,6 +505,20 @@ void com_mt79_driver::publishStats() {
   setProperty("MT79LastDbm", static_cast<uint32_t>(static_cast<uint8_t>(fDev->last_dbm)), 32);
   setProperty("MT79LastCh", static_cast<uint32_t>(fDev->last_ch), 32);
   setProperty("MT79ChannelNow", static_cast<uint32_t>(fDev->channel), 32);
+
+  /* Station state, so a post-boot check can tell "no association" from
+   * "association in progress" without the user client. */
+  setProperty("MT79StaState", static_cast<uint32_t>(fDev->sta.state), 32);
+  setProperty("MT79StaAid", static_cast<uint32_t>(fDev->sta.aid), 32);
+  setProperty("MT79StaRssi", static_cast<uint32_t>(static_cast<uint8_t>(fDev->sta.rssi)), 32);
+  setProperty("MT79StaTx", fDev->sta.tx_data, 32);
+  setProperty("MT79StaRx", fDev->sta.rx_data, 32);
+  if (fDev->sta_cfg.ssid_len > 0) {
+    char ssid[34];
+    memcpy(ssid, fDev->sta_cfg.ssid, fDev->sta_cfg.ssid_len);
+    ssid[fDev->sta_cfg.ssid_len] = '\0';
+    setProperty("MT79StaSsid", ssid);
+  }
   setProperty("MT79WidthNow", static_cast<uint32_t>(fDev->width_mhz), 32);
 
   /* Filter A/B: counts collected after the RX filters were cleared. */
@@ -540,7 +591,115 @@ void com_mt79_driver::publishStats() {
   }
 }
 
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+/* ------------------------------------------------------------------------ */
+/* IOEthernetController surface                                            */
+/* ------------------------------------------------------------------------ */
+
+UInt32 com_mt79_driver::outputPacket(mbuf_t packet, void *param) {
+  (void)param;
+  if (packet == nullptr) return kIOReturnOutputSuccess;
+
+  UInt32 result = kIOReturnOutputDropped;
+  if (fDev != nullptr && fLock != nullptr) {
+    const size_t total = mbuf_pkthdr_len(packet);
+    const size_t len = (total != 0) ? total : mbuf_len(packet);
+    if (len >= 14 && len <= mt79::MT79_MAX_TX_DATA) {
+      uint8_t frame[mt79::MT79_MAX_TX_DATA];
+      if (mbuf_copydata(packet, 0, len, frame) == 0) {
+        IOLockLock(fLock);
+        if (fDev->sta_send_data(frame, static_cast<uint32_t>(len))) {
+          result = kIOReturnOutputSuccess;
+          fTxDown++;
+        }
+        IOLockUnlock(fLock);
+      }
+    }
+  }
+
+  if (result != kIOReturnOutputSuccess) fTxDropped++;
+  freePacket(packet);
+  return result;
+}
+
+IOReturn com_mt79_driver::getHardwareAddress(IOEthernetAddress *address) {
+  if (address == nullptr || fDev == nullptr) return kIOReturnNotReady;
+  memcpy(address->bytes, fDev->mac, 6);
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::enable(IONetworkInterface *interface) {
+  (void)interface;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::disable(IONetworkInterface *interface) {
+  (void)interface;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::getPacketFilters(const OSSymbol *group, UInt32 *filters) const {
+  if (group == nullptr || filters == nullptr) return kIOReturnBadArgument;
+  if (group != gIONetworkFilterGroup) return kIOReturnUnsupported;
+  *filters = kIOPacketFilterUnicast | kIOPacketFilterBroadcast | kIOPacketFilterMulticast |
+             kIOPacketFilterPromiscuous;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::setMulticastMode(bool active) {
+  (void)active;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::setMulticastList(IOEthernetAddress *addrs, UInt32 count) {
+  (void)addrs;
+  (void)count;
+  return kIOReturnSuccess;
+}
+
+IOReturn com_mt79_driver::setPromiscuousMode(bool active) {
+  (void)active;
+  return kIOReturnSuccess;
+}
+
+/* 802.3 frame from the core -> mbuf -> interface input queue. */
+void com_mt79_driver::rx8023Trampoline(void *ctx, const uint8_t *frame, uint32_t len) {
+  auto *self = static_cast<com_mt79_driver *>(ctx);
+  if (self == nullptr || self->fNetIf == nullptr || frame == nullptr || len == 0) return;
+
+  mbuf_t packet = nullptr;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, len, nullptr, &packet) != 0 || packet == nullptr) return;
+  if (mbuf_copyback(packet, 0, len, frame, MBUF_DONTWAIT) != 0) {
+    mbuf_freem(packet);
+    return;
+  }
+
+  self->fNetIf->inputPacket(packet, len);
+  self->fRxUp++;
+}
+
+/* Association state drives the ifnet link flag, so DHCP only starts once the
+ * AP accepted us. */
+void com_mt79_driver::updateLinkStatus() {
+  if (fDev == nullptr || fNetIf == nullptr) return;
+
+  const bool linked = (fDev->sta.state == mt79::StaState::linked);
+  if (linked == fLinkUp) return;
+  fLinkUp = linked;
+
+  if (linked) {
+    setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive);
+    IOLog("MT79: link up, aid %u rssi %d\n", fDev->sta.aid, fDev->sta.rssi);
+  } else {
+    setLinkStatus(kIONetworkLinkValid);
+    IOLog("MT79: link down (sta state %u)\n", static_cast<unsigned>(fDev->sta.state));
+  }
+  setProperty("MT79LinkUp", linked ? 1 : 0, 32);
+}
+#endif /* MT79_WITH_NETIF */
+
 #if MT79_WITH_IO80211
+
 /* ------------------------------------------------------------------------ */
 /* IO80211 surface                                                          */
 /* ------------------------------------------------------------------------ */
@@ -612,3 +771,7 @@ SInt32 com_mt79_driver::enableFeature(IO80211FeatureCode code, void *data) {
 }
 
 #endif /* MT79_WITH_IO80211 */
+
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+/* Declared here to keep the surface list in the header short. */
+#endif

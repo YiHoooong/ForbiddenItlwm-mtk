@@ -18,10 +18,24 @@
 #include "mt79_mcu.h"
 #include "mt79_regs.h"
 #include "mt79_ring.h"
+#include "mt79_sta.h"
 #include "mt79_txrx.h"
 #include "mt79_util.h"
 
 namespace mt79 {
+
+struct Device;
+
+/* Shared logging helpers (implemented in mt79_dev.cpp). */
+void report(Device *dev, const char *tag, Str &s);
+void set_err(Str *err, const char *msg);
+
+/* One Ethernet frame handed up to the network stack. */
+typedef void (*Rx8023Sink)(void *ctx, const uint8_t *frame, uint32_t len);
+
+/* Largest Ethernet frame we accept from the stack (jumbo frames are not
+ * negotiated with the AP, so standard MTU + header slack is enough). */
+constexpr uint32_t MT79_MAX_TX_DATA = 2048;
 
 struct OpenParams {
   FwImage patch{};
@@ -43,9 +57,27 @@ struct ScanEntry {
 
 constexpr uint32_t MT79_MAX_SCAN_CHANNELS = 16;
 
+/* One entry per BSSID seen in beacons / probe responses. This is the raw
+ * material a Wi-Fi scan has to return, collected without any IO80211 help. */
+struct BssEntry {
+  uint8_t bssid[6] = {0};
+  char ssid[33] = {0};
+  uint8_t ssid_len = 0;
+  uint8_t channel = 0;
+  int8_t rssi = -127;
+  uint16_t capability = 0;
+  bool privacy = false; /* RSN or WPA element present */
+  uint32_t beacons = 0;
+};
+
+constexpr uint32_t MT79_MAX_BSS = 24;
+
 struct ScanState {
   bool active = false;
   bool done = false;
+  bool full = false;    /* keep sweeping after the first beacon (BSS survey) */
+  uint8_t home_ch = 0;  /* channel to return to when the sweep ends */
+  uint16_t home_width = 20;
   uint32_t count = 0;
   uint32_t index = 0;
   uint32_t sweeps = 0;
@@ -53,6 +85,11 @@ struct ScanState {
   uint64_t next_hop_us = 0;
   uint8_t found_channel = 0;
   ScanEntry entries[MT79_MAX_SCAN_CHANNELS];
+};
+
+struct BssTable {
+  uint32_t count = 0;
+  BssEntry entries[MT79_MAX_BSS];
 };
 
 struct Stats {
@@ -110,6 +147,15 @@ struct Device {
 
   Stats stats{};
   ScanState scan{};
+  BssTable bss{};
+
+  /* Station mode. */
+  StaConfig sta_cfg{};
+  StaStatus sta{};
+  uint16_t tx_seq = 0;
+  uint64_t sta_next_retry_us = 0;
+  Rx8023Sink sink8023 = nullptr;
+  void *sink8023_ctx = nullptr;
   uint8_t last_fc0 = 0;
   uint8_t last_fc1 = 0;
   uint16_t last_len = 0;
@@ -142,12 +188,27 @@ struct Device {
   /* Broadcast probe request on the current channel: the cheapest end-to-end
    * transmit test (a working TX path is answered with a probe response). */
   bool send_probe_request();
+
+  /* Station association (open networks). */
+  bool sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err);
+  bool sta_send_data(const uint8_t *eth, uint32_t len);
+  void set_data_sink(Rx8023Sink sink, void *ctx) {
+    sink8023 = sink;
+    sink8023_ctx = ctx;
+  }
   uint32_t poll(RxSink sink, void *sink_ctx);
 
   /* Channel sweep: fills scan.entries, then parks on the strongest channel. */
-  void begin_scan(uint32_t dwell_ms);
+  void begin_scan(uint32_t dwell_ms, bool full = false);
   void scan_tick();
+  void sta_tick();
   void clear_rx_filters();
+  void learn_bss(const RxFrame &frame);
+  void sta_on_mgmt(const RxFrame &frame);
+  bool sta_on_data(const RxFrame &frame, Rx8023Sink sink, void *ctx);
+  bool sta_send_auth();
+  bool sta_send_assoc();
+  bool sta_program_bss();
   void apply_rx_filters();
 
   /* -- diagnostics -------------------------------------------------------- */
@@ -196,7 +257,7 @@ struct Device {
   bool mcu_set_chan_domain();
   bool mcu_rx_filter();
   bool mcu_set_sniffer(bool enable);
-  bool mcu_config_sniffer(uint8_t ch, uint16_t width_mhz);
+  bool mcu_config_sniffer(uint8_t ch, uint16_t width);
   bool mcu_rxfilter_bitop(uint8_t bit_op, uint32_t bit_map);
   bool sniffer_on = false;
 

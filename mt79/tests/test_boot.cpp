@@ -65,6 +65,74 @@ uint32_t build_ram_image(uint8_t *out, uint32_t cap, uint32_t payload_len = 128)
   return total;
 }
 
+uint8_t g_eth[2048];
+uint32_t g_eth_len = 0;
+uint32_t g_eth_frames = 0;
+
+void sink8023(void *, const uint8_t *frame, uint32_t len) {
+  g_eth_frames++;
+  g_eth_len = len;
+  const uint32_t n = len < sizeof(g_eth) ? len : sizeof(g_eth);
+  memcpy(g_eth, frame, n);
+}
+
+/* Authentication response: algorithm 0, sequence 2, status. */
+uint32_t build_auth_rsp(uint8_t *f, uint32_t cap, const uint8_t our[6], uint16_t status) {
+  const uint8_t bssid[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint32_t len = 24 + 6;
+  if (cap < len) return 0;
+  memset(f, 0, len);
+  f[0] = 0xb0;
+  memcpy(f + 4, our, 6);
+  memcpy(f + 10, bssid, 6);
+  memcpy(f + 16, bssid, 6);
+  f[24] = 0;
+  f[25] = 0;
+  f[26] = 2; /* transaction 2 */
+  f[28] = static_cast<uint8_t>(status & 0xff);
+  f[29] = static_cast<uint8_t>(status >> 8);
+  return len;
+}
+
+/* Association response: capability, interval, status, aid. */
+uint32_t build_assoc_rsp(uint8_t *f, uint32_t cap, const uint8_t our[6], uint16_t status,
+                         uint16_t aid) {
+  const uint8_t bssid[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint32_t len = 24 + 8;
+  if (cap < len) return 0;
+  memset(f, 0, len);
+  f[0] = 0x10;
+  memcpy(f + 4, our, 6);
+  memcpy(f + 10, bssid, 6);
+  memcpy(f + 16, bssid, 6);
+  f[24] = 0x21;
+  f[25] = 0x04;
+  f[26] = 10;
+  f[28] = static_cast<uint8_t>(status & 0xff);
+  f[29] = static_cast<uint8_t>(status >> 8);
+  f[30] = static_cast<uint8_t>(aid & 0xff);
+  f[31] = static_cast<uint8_t>(0xc0 | (aid >> 8));
+  return len;
+}
+
+/* A FromDS data frame carrying an Ethernet payload for us. */
+uint32_t build_data_from_ds(uint8_t *f, uint32_t cap, const uint8_t our[6]) {
+  const uint32_t len = 24 + 8 + 46;
+  if (cap < len) return 0;
+  memset(f, 0, len);
+  f[0] = 0x08;
+  f[1] = 0x02; /* FromDS */
+  memcpy(f + 4, our, 6); /* addr1: us */
+  const uint8_t bssid[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  memcpy(f + 10, bssid, 6);
+  const uint8_t src[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  memcpy(f + 16, src, 6);
+  const uint8_t llc[8] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00};
+  memcpy(f + 24, llc, 8);
+  for (uint32_t i = 0; i < 46; i++) f[32 + i] = static_cast<uint8_t>(i);
+  return len;
+}
+
 uint32_t build_beacon(uint8_t *f, uint32_t cap) {
   const uint32_t len = 24 + 12 + 6;
   if (cap < len) return 0;
@@ -205,6 +273,12 @@ void flow_tx_rx() {
     CHECK_EQ(fake.last_tx_len, 41); /* header + SSID + rates + ext rates + DS */
   }
 
+  /* A received beacon must land in the BSS table with its SSID. */
+  CHECK_EQ(dev->bss.count, 1);
+  CHECK(strcmp(dev->bss.entries[0].ssid, "test") == 0);
+  CHECK_EQ(dev->bss.entries[0].channel, 149);
+  CHECK_EQ(dev->bss.entries[0].beacons, 1);
+
   /* MCU records on the same ring must be counted, not delivered as frames. */
   {
     uint8_t mrec[64];
@@ -276,6 +350,113 @@ void flow_ring_full() {
   device_destroy(dev);
 }
 
+/* Open-network association, run end to end against the fake device. */
+void flow_connect() {
+  section("open network association");
+
+  FakeDevice fake;
+  fake_init(&fake);
+  Hal hal = fake_hal(&fake);
+
+  Str err;
+  Device *dev = device_create(hal, &err);
+  CHECK(dev != nullptr);
+  if (dev == nullptr) return;
+
+  uint8_t patch[512];
+  uint8_t ram[512];
+  OpenParams p{};
+  p.patch.data = patch;
+  p.patch.len = build_patch_image(patch, sizeof(patch));
+  p.ram.data = ram;
+  p.ram.len = build_ram_image(ram, sizeof(ram));
+  p.channel = 149;
+  p.width_mhz = 80;
+  CHECK(dev->boot(p, &err));
+
+  dev->set_data_sink(sink8023, nullptr);
+
+  /* The AP has to be in the scan table before connecting. */
+  uint8_t beacon[256];
+  const uint32_t blen = build_beacon(beacon, sizeof(beacon));
+  uint8_t rec[512];
+  uint32_t rn = fake_build_rx_record(rec, sizeof(rec), beacon, blen, -45, 149);
+  CHECK(fake_inject(&fake, MT_RX_DATA_RING_BASE, rec, rn));
+  dev->poll(sink, nullptr);
+  CHECK_EQ(dev->bss.count, 1);
+
+  /* Connect: the first thing on the air must be an authentication request. */
+  Str cerr;
+  CHECK(dev->sta_connect(reinterpret_cast<const uint8_t *>("test"), 4, &cerr));
+  CHECK_EQ(dev->sta.state, StaState::auth_sent);
+  CHECK_EQ(fake.last_tx[0], 0xb0);
+  CHECK_EQ(fake.last_tx_len, 30);
+  CHECK(memcmp(fake.last_tx + 4, dev->bss.entries[0].bssid, 6) == 0);
+
+  /* Authentication accepted -> association request with the SSID in it. */
+  uint8_t rsp[128];
+  uint32_t rlen = build_auth_rsp(rsp, sizeof(rsp), dev->mac, 0);
+  rn = fake_build_rx_record(rec, sizeof(rec), rsp, rlen, -45, 149);
+  CHECK(fake_inject(&fake, MT_RX_DATA_RING_BASE, rec, rn));
+  dev->poll(sink, nullptr);
+  CHECK_EQ(dev->sta.state, StaState::assoc_sent);
+  CHECK_EQ(dev->sta.auth_rsp, 1);
+  CHECK_EQ(fake.last_tx[0], 0x00); /* association request */
+  CHECK_EQ(fake.last_tx[24 + 4 + 1], 4); /* SSID element length at 29 */
+
+  /* Association accepted -> linked, with the peer record pushed to the MCU. */
+  const uint32_t mcu_before = fake.mcu_commands;
+  rlen = build_assoc_rsp(rsp, sizeof(rsp), dev->mac, 0, 0x0123);
+  rn = fake_build_rx_record(rec, sizeof(rec), rsp, rlen, -45, 149);
+  CHECK(fake_inject(&fake, MT_RX_DATA_RING_BASE, rec, rn));
+  dev->poll(sink, nullptr);
+  CHECK_EQ(dev->sta.state, StaState::linked);
+  CHECK_EQ(dev->sta.aid, 0x0123);
+  CHECK(fake.mcu_commands > mcu_before); /* BSS + peer STA records */
+  CHECK_EQ(dev->sta_cfg.channel, 149);
+
+  /* Ethernet frame in, 802.11 data frame out (ToDS, LLC/SNAP, wcid 1). */
+  uint8_t eth[64];
+  memset(eth, 0, sizeof(eth));
+  const uint8_t dst[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+  memcpy(eth, dst, 6);
+  memcpy(eth + 6, dev->mac, 6);
+  eth[12] = 0x08; /* IPv4 */
+  eth[13] = 0x00;
+  for (uint32_t i = 14; i < sizeof(eth); i++) eth[i] = static_cast<uint8_t>(i);
+  CHECK(dev->sta_send_data(eth, sizeof(eth)));
+  CHECK_EQ(fake.last_tx[0], 0x08);
+  CHECK_EQ(fake.last_tx[1], 0x01); /* ToDS */
+  CHECK_EQ(fake.last_tx_len, 24 + 8 + (sizeof(eth) - 14));
+  CHECK(memcmp(fake.last_tx + 24, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8) == 0);
+  CHECK_EQ(dev->sta.tx_data, 1);
+
+  /* Frame from the AP comes back up as 802.3. */
+  g_eth_frames = 0;
+  uint8_t df[256];
+  const uint32_t dlen = build_data_from_ds(df, sizeof(df), dev->mac);
+  rn = fake_build_rx_record(rec, sizeof(rec), df, dlen, -45, 149);
+  CHECK(fake_inject(&fake, MT_RX_DATA_RING_BASE, rec, rn));
+  dev->poll(sink, nullptr);
+  CHECK_EQ(g_eth_frames, 1);
+  CHECK_EQ(g_eth_len, 14 + 46);
+  CHECK(memcmp(g_eth, dev->mac, 6) == 0);           /* DA */
+  CHECK_EQ(g_eth[12], 0x08);                         /* ethertype restored */
+  CHECK_EQ(g_eth[14], 0);                           /* payload untouched */
+  CHECK_EQ(dev->sta.rx_data, 1);
+
+  /* A frame addressed elsewhere must not reach the stack. */
+  g_eth_frames = 0;
+  df[4] = 0x0a; /* not us: our MAC starts with the locally-administered 0x02 */
+  rn = fake_build_rx_record(rec, sizeof(rec), df, dlen, -45, 149);
+  CHECK(fake_inject(&fake, MT_RX_DATA_RING_BASE, rec, rn));
+  dev->poll(sink, nullptr);
+  CHECK_EQ(dev->sta.rx_data, 1); /* rejected frame must not be counted */
+  CHECK_EQ(g_eth_frames, 0);
+
+  device_destroy(dev);
+}
+
 } // namespace
 
 void run_flow_tests();
@@ -284,4 +465,5 @@ void run_flow_tests() {
   flow_boot();
   flow_tx_rx();
   flow_ring_full();
+  flow_connect();
 }

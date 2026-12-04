@@ -14,6 +14,15 @@ const char kTagDma[] = "dma";
 const char kTagFw[] = "firmware";
 const char kTagMac[] = "mac";
 
+// 2.4 GHz and 5 GHz channels the firmware regulatory table should advertise.
+const uint8_t kChan2g[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+const uint8_t kChan5g[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116,
+                           120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
+
+} // namespace
+
+/* Defined here and declared in the header so the station-mode translation unit
+ * can use the same logging and error helpers. */
 void report(Device *dev, const char *tag, Str &s) { log_line(dev->hal, tag, s); }
 
 void set_err(Str *err, const char *msg) {
@@ -21,13 +30,6 @@ void set_err(Str *err, const char *msg) {
   err->reset();
   err->add(msg);
 }
-
-/* 2.4 GHz and 5 GHz channels the firmware regulatory table should advertise. */
-const uint8_t kChan2g[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
-const uint8_t kChan5g[] = {36,  40,  44,  48,  52,  56,  60,  64,  100, 104, 108, 112, 116,
-                           120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165};
-
-} // namespace
 
 /* ------------------------------------------------------------------------ */
 /* Register access                                                          */
@@ -683,8 +685,8 @@ bool Device::mcu_set_sniffer(bool enable) {
   return true;
 }
 
-bool Device::mcu_config_sniffer(uint8_t ch, uint16_t width_mhz) {
-  const McuSnifferConfig req = mcu_make_sniffer_config(ch, width_mhz);
+bool Device::mcu_config_sniffer(uint8_t ch, uint16_t width) {
+  const McuSnifferConfig req = mcu_make_sniffer_config(ch, width);
   McuCmd cmd{};
   cmd.uni = true;
   cmd.uni_cid = MCU_UNI_CMD_SNIFFER;
@@ -748,16 +750,16 @@ bool Device::set_address(const uint8_t new_mac[6], Str *err) {
   /* BSS 0: AWDL's shared BSSID, full PHY bitmap, QoS enabled. */
   static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
   const uint8_t bss_ch = (channel == 0) ? 149 : channel;
-  const McuBssBasicQbss bss = mcu_make_bss_basic(bss_ch, kAwdlBssid);
-  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &bss, sizeof(bss), err)) return false;
+  const McuBssBasicQbss bss_info = mcu_make_bss_basic(bss_ch, kAwdlBssid);
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &bss_info, sizeof(bss_info), err)) return false;
 
   const McuBssRlm rlm = mcu_make_bss_rlm(bss_ch, width_mhz);
   if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &rlm, sizeof(rlm), err)) return false;
 
   /* Broadcast STA record at index 0: without it the LMAC has no peer context
    * and silently drops everything we hand it. */
-  const McuStaRecBasic sta = mcu_make_sta_rec_broadcast();
-  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &sta, sizeof(sta), err)) {
+  const McuStaRecBasic bcast = mcu_make_sta_rec_broadcast();
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &bcast, sizeof(bcast), err)) {
     if (err) {
       err->reset();
       err->add("STA_REC_UPDATE (broadcast) failed");
@@ -1002,14 +1004,24 @@ size_t Device::drain_rx_ring(Ring &ring, RxSink sink, void *sink_ctx) {
     else if (ftype == 0x08u) stats.rx_data_frames++;
     else stats.rx_ctrl++;
 
-    /* Management frame, subtype 8 = beacon. */
+    /* Management frame, subtype 8 = beacon, 5 = probe response: both carry the
+     * SSID/DS/RSN elements a scan result needs. */
     const bool is_beacon =
         f.len >= 24 && (f.data[0] & 0xfcu) == 0x80u && (f.data[0] >> 4) == 0x08u;
+    const bool is_probe_resp =
+        f.len >= 24 && (f.data[0] & 0xfcu) == 0x80u && (f.data[0] >> 4) == 0x05u;
+    if (is_beacon || is_probe_resp) learn_bss(f);
+
+    /* Association exchanges and data for our own interface. */
+    if (ftype == 0x00u && !is_beacon && !is_probe_resp) sta_on_mgmt(f);
+    if (f.mcu_event == false && ftype == 0x08u) (void)sta_on_data(f, sink8023, sink8023_ctx);
+
     if (is_beacon) {
       stats.rx_beacons++;
       if (scan.active) {
         if (scan.index < scan.count) scan.entries[scan.index].beacons++;
-        if (scan.found_channel == 0) scan.found_channel = f.channel;
+        /* A full survey keeps sweeping; a parking scan stops at the first one. */
+        if (!scan.full && scan.found_channel == 0) scan.found_channel = f.channel;
       }
     }
 
@@ -1022,19 +1034,74 @@ size_t Device::drain_rx_ring(Ring &ring, RxSink sink, void *sink_ctx) {
   return count_frames;
 }
 
+/* ---- BSS table ---------------------------------------------------------- */
+
+void Device::learn_bss(const RxFrame &f) {
+  if (f.len < 24 + 12 + 2) return;
+
+  const uint8_t *bssid = f.data + 16;
+  const uint32_t ie_ofs = 24 + 12; /* MAC header + fixed parameters */
+  if (f.len < ie_ofs + 2) return;
+
+  /* Find or allocate the entry first: only learned frames update an entry. */
+  BssEntry *slot = nullptr;
+  for (uint32_t i = 0; i < bss.count; i++) {
+    if (memcmp(bss.entries[i].bssid, bssid, 6) == 0) {
+      slot = &bss.entries[i];
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    if (bss.count >= MT79_MAX_BSS) return;
+    slot = &bss.entries[bss.count++];
+    memset(slot, 0, sizeof(*slot));
+    memcpy(slot->bssid, bssid, 6);
+    slot->rssi = -127;
+  }
+
+  slot->beacons++;
+  slot->rssi = f.dbm;
+  slot->capability = static_cast<uint16_t>(f.data[24] | (f.data[25] << 8));
+
+  uint32_t p = ie_ofs;
+  while (p + 2 <= f.len) {
+    const uint8_t id = f.data[p];
+    const uint8_t len = f.data[p + 1];
+    if (p + 2 + len > f.len) break;
+    const uint8_t *ie = f.data + p + 2;
+
+    if (id == 0) { /* SSID */
+      const uint32_t n = (len > 32) ? 32 : len;
+      memcpy(slot->ssid, ie, n);
+      slot->ssid[n] = '\0';
+      slot->ssid_len = static_cast<uint8_t>(n);
+    } else if (id == 3 && len >= 1) { /* DS parameter: primary channel */
+      slot->channel = ie[0];
+    } else if (id == 48 || id == 221) { /* RSN, or vendor WPA */
+      if (id == 48) slot->privacy = true;
+    }
+    p += 2 + len;
+  }
+
+  if (slot->channel == 0) slot->channel = f.channel;
+}
+
 /* ---- channel sweep ------------------------------------------------------ */
 
-void Device::begin_scan(uint32_t dwell_ms) {
+void Device::begin_scan(uint32_t dwell_ms, bool full) {
   static const uint8_t kChannels[] = {36, 40, 44, 48, 149, 153, 157, 161, 6, 1, 11};
   static const uint32_t kCount = sizeof(kChannels);
 
   scan = ScanState{};
+  scan.full = full;
+  scan.home_ch = channel;
+  scan.home_width = width_mhz;
   scan.count = (kCount < MT79_MAX_SCAN_CHANNELS) ? kCount : MT79_MAX_SCAN_CHANNELS;
   scan.dwell_ms = (dwell_ms == 0) ? 400u : dwell_ms;
   for (uint32_t i = 0; i < scan.count; i++) scan.entries[i].channel = kChannels[i];
 
   Str s;
-  s.add("scan start on ");
+  s.add(full ? "full scan on " : "scan start on ");
   s.dec(scan.count);
   s.add(" channels, ");
   s.dec(scan.dwell_ms);
@@ -1086,7 +1153,7 @@ void Device::scan_tick() {
   const uint64_t now = hal.now_us();
   Str err;
 
-  if (scan.found_channel != 0) {
+  if (!scan.full && scan.found_channel != 0) {
     /* Beacons seen: stop sweeping and sit on that channel at full width. */
     scan.active = false;
     scan.done = true;
@@ -1106,7 +1173,24 @@ void Device::scan_tick() {
     scan.sweeps++;
   }
 
-  if (scan.sweeps >= 3) {
+  const uint32_t kMaxSweeps = scan.full ? 1u : 3u;
+  if (scan.sweeps >= kMaxSweeps) {
+    if (scan.full) {
+      /* Survey finished: go back to the channel we were serving on so RX and
+       * any pending TX resume where they were. */
+      scan.active = false;
+      scan.done = true;
+      (void)set_channel(scan.home_ch, scan.home_width, &err);
+      Str done;
+      done.add("full scan done, back on ch ");
+      done.dec(scan.home_ch);
+      done.add(", ");
+      done.dec(bss.count);
+      done.add(" BSS known");
+      log_line(hal, kTagMac, done);
+      return;
+    }
+
     /* Three full sweeps with no beacon: park on the channel with the most
      * frames (could be probe responses) or fall back to the default. */
     uint32_t best_frames = 0;
@@ -1150,6 +1234,7 @@ uint32_t Device::poll(RxSink sink, void *sink_ctx) {
   if (!dma_running) return 0;
 
   scan_tick();
+  sta_tick();
   drain_mcu_async();
   ring_tx_reclaim(hal, tx_data);
 

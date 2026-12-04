@@ -23,6 +23,9 @@
 #define MT79_UC_PROBE 7
 #define MT79_UC_SEND 8
 #define MT79_UC_SNIFFER 9
+#define MT79_UC_BSS 10
+#define MT79_UC_CONNECT 11
+#define MT79_UC_STA 12
 
 typedef struct {
   uint32_t addr;
@@ -44,6 +47,7 @@ typedef struct {
 
 typedef struct {
   uint32_t dwell_ms;
+  uint32_t full; /* 1 = survey every channel and come back, 0 = park on first beacon */
 } mt79_scan_in;
 
 typedef struct {
@@ -61,6 +65,50 @@ typedef struct {
 typedef struct {
   uint32_t enable;
 } mt79_sniffer_in;
+
+/* prefixed to avoid clashing with mt79::MT79_MAX_BSS in the core */
+#define MT79_IOCTL_MAX_BSS 24
+
+typedef struct {
+  uint8_t bssid[6];
+  uint8_t ssid_len;
+  char ssid[33];
+  uint8_t channel;
+  int8_t rssi;
+  uint16_t capability;
+  uint8_t privacy;
+  uint8_t pad;
+  uint32_t beacons;
+} mt79_bss_entry;
+
+typedef struct {
+  uint32_t count;
+  uint32_t capacity;
+  mt79_bss_entry entries[MT79_IOCTL_MAX_BSS];
+} mt79_bss_list;
+
+typedef struct {
+  uint8_t ssid_len;
+  uint8_t pad[3];
+  char ssid[33];
+} mt79_connect_in;
+
+typedef struct {
+  uint32_t state; /* 0 idle, 1 auth sent, 2 assoc sent, 3 linked, 4 failed */
+  uint32_t aid;
+  uint32_t last_status;
+  uint32_t auth_sent;
+  uint32_t auth_rsp;
+  uint32_t assoc_sent;
+  uint32_t assoc_rsp;
+  uint32_t tx_data;
+  uint32_t rx_data;
+  int32_t rssi;
+  uint8_t bssid[6];
+  uint8_t channel;
+  uint8_t ssid_len;
+  char ssid[33];
+} mt79_sta_info;
 
 typedef struct {
   uint32_t chip_id;

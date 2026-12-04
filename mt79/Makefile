@@ -62,6 +62,8 @@ KEXT_SRC       := $(wildcard src/kext/*.cpp) $(BUILD)/gen/Mt79FirmwareBlob.cpp
 # than the runtime IO80211Family (26.7.3) and the kernel refuses to load that.
 # Build with `make kext IO80211=1` once a matching SDK is available.
 IO80211        ?= 0
+# Ethernet interface (IOEthernetController): public API, loads on this system.
+NETIF          ?= 1
 ifeq ($(IO80211),1)
 IO80211_INC    := -I../include/Airport -I../include
 IO80211_DEFS   := -DMT79_WITH_IO80211=1 -D__IO80211_TARGET=__MAC_26_0 -DAIRPORT \
@@ -70,10 +72,16 @@ else
 IO80211_INC    :=
 IO80211_DEFS   := -DMT79_WITH_IO80211=0
 endif
+
+ifeq ($(NETIF),1)
+NETIF_DEFS     := -DMT79_WITH_NETIF=1
+else
+NETIF_DEFS     := -DMT79_WITH_NETIF=0
+endif
 KEXT_CXXFLAGS  := $(CXXSTD) -O2 -Wall -Wextra -Wno-unused-parameter \
                   -Wno-inconsistent-missing-override -Wno-deprecated-declarations \
                   -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-common -nostdinc++ \
-                  -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 $(IO80211_DEFS) \
+                  -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 $(IO80211_DEFS) $(NETIF_DEFS) \
                   -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC) \
                   -I$(KERNEL_HEADERS)
 
@@ -88,6 +96,16 @@ kext: host-info firmware-blob
 	$(CXX) -mkernel -fapple-kext -nostdlib -r -Wl,-kext -isysroot $(SDK) \
 	  $(BUILD)/kext/*.o -o $(KEXT_BIN) -L$(SDK)/usr/lib -lkmodc++ -lkmod
 	@cp kext/Info.plist $(KEXT_BUNDLE)/Contents/Info.plist
+	@if [ "$(IO80211)" != "1" ]; then \
+	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IO80211Family" \
+	    $(KEXT_BUNDLE)/Contents/Info.plist 2>/dev/null || true; \
+	  echo "  deps: kernel + IOPCIFamily + IONetworkFamily"; \
+	fi
+	@if [ "$(NETIF)" != "1" ] && [ "$(IO80211)" != "1" ]; then \
+	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IONetworkFamily" \
+	    $(KEXT_BUNDLE)/Contents/Info.plist 2>/dev/null || true; \
+	  echo "  deps: kernel + IOPCIFamily only (no network interface)"; \
+	fi
 	@if [ -f firmware/WIFI_MT7922_patch_mcu_1_1_hdr.bin ]; then \
 	  cp firmware/*.bin $(KEXT_BUNDLE)/Contents/Resources/firmware/; \
 	  echo "  bundled firmware into $(KEXT_BUNDLE)/Contents/Resources/firmware"; \

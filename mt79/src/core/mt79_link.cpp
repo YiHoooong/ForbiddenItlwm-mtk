@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * mt79_link.cpp - station association on top of the verified hardware path.
+ *
+ * Open-system only: authentication, association, then plain data frames. WPA2
+ * needs the four-way handshake and key installation in the firmware, which is a
+ * separate step.
+ */
+#include "mt79_dev.h"
+#include "mt79_sta.h"
+
+#include <string.h>
+
+namespace mt79 {
+
+const char kTagSta[] = "sta";
+
+namespace {
+
+constexpr uint32_t kAuthRetryMs = 500;
+constexpr uint32_t kAssocRetryMs = 1000;
+constexpr uint32_t kMaxRetries = 5;
+constexpr uint8_t kPeerWcid = 1;
+
+bool is_from(const uint8_t *frame, const uint8_t addr[6]) {
+  return memcmp(frame + 10, addr, 6) == 0;
+}
+
+} // namespace
+
+bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err) {
+  if (!dma_running || !mac_set) {
+    set_err(err, "device not ready");
+    return false;
+  }
+  if (ssid == nullptr || ssid_len > MT79_STA_MAX_SSID) {
+    set_err(err, "bad SSID");
+    return false;
+  }
+
+  const BssEntry *found = nullptr;
+  for (uint32_t i = 0; i < bss.count; i++) {
+    if (bss.entries[i].ssid_len == ssid_len &&
+        memcmp(bss.entries[i].ssid, ssid, ssid_len) == 0) {
+      found = &bss.entries[i];
+      break;
+    }
+  }
+  if (found == nullptr) {
+    /* Not in the table yet: run a survey and let the caller retry. */
+    set_err(err, "SSID not seen yet, run a full scan first");
+    begin_scan(300, true);
+    return false;
+  }
+  if (found->privacy) {
+    set_err(err, "network is encrypted (WPA2 not implemented yet)");
+    return false;
+  }
+
+  const uint8_t ch = (found->channel != 0) ? found->channel : channel;
+
+  sta = StaStatus{};
+  memset(&sta_cfg, 0, sizeof(sta_cfg));
+  memcpy(sta_cfg.bssid, found->bssid, 6);
+  memcpy(sta_cfg.ssid, ssid, ssid_len);
+  sta_cfg.ssid_len = ssid_len;
+  sta_cfg.channel = ch;
+  sta_cfg.width_mhz = (ch <= 14) ? 20 : 20;
+  sta.rssi = found->rssi;
+
+  Str e2;
+  if (!set_channel(ch, sta_cfg.width_mhz, &e2)) {
+    set_err(err, "retune failed");
+    return false;
+  }
+
+  Str s;
+  s.add("associating to ");
+  s.add(reinterpret_cast<const char *>(ssid), ssid_len);
+  s.add(" ch ");
+  s.dec(ch);
+  report(this, kTagSta, s);
+
+  return sta_send_auth();
+}
+
+bool Device::sta_send_auth() {
+  uint8_t frame[96];
+  const uint32_t n = sta_build_auth(frame, sizeof(frame), mac, sta_cfg.bssid, tx_seq++);
+  if (n == 0) return false;
+
+  TxParams p{};
+  p.rate_mbps = 6;
+  if (!transmit(frame, n, p)) return false;
+
+  sta.auth_sent++;
+  sta.state = StaState::auth_sent;
+  sta_next_retry_us = hal.now_us() + static_cast<uint64_t>(kAuthRetryMs) * 1000ull;
+  return true;
+}
+
+bool Device::sta_send_assoc() {
+  uint8_t frame[160];
+  const uint32_t n = sta_build_assoc(frame, sizeof(frame), mac, sta_cfg.bssid, tx_seq++,
+                                    sta_cfg.ssid, sta_cfg.ssid_len, sta_cfg.channel);
+  if (n == 0) return false;
+
+  TxParams p{};
+  p.rate_mbps = 6;
+  if (!transmit(frame, n, p)) return false;
+
+  sta.assoc_sent++;
+  sta.state = StaState::assoc_sent;
+  sta_next_retry_us = hal.now_us() + static_cast<uint64_t>(kAssocRetryMs) * 1000ull;
+  return true;
+}
+
+/* Program the firmware with the real BSS once association succeeded: the BSS
+ * record still carries the placeholder BSSID from bring-up. */
+bool Device::sta_program_bss() {
+  Str err;
+  const McuBssBasicQbss basic = mcu_make_bss_basic(sta_cfg.channel, sta_cfg.bssid);
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &basic, sizeof(basic), &err)) {
+    report(this, kTagSta, err);
+    return false;
+  }
+
+  const McuBssRlm rlm = mcu_make_bss_rlm(sta_cfg.channel, sta_cfg.width_mhz);
+  if (!mcu_send_uni(MCU_UNI_CMD_BSS_INFO_UPDATE, &rlm, sizeof(rlm), &err)) {
+    report(this, kTagSta, err);
+    return false;
+  }
+
+  const McuStaRecBasic peer = mcu_make_sta_rec_peer(kPeerWcid, sta_cfg.bssid, sta.aid);
+  if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &peer, sizeof(peer), &err)) {
+    report(this, kTagSta, err);
+    return false;
+  }
+  return true;
+}
+
+bool Device::sta_send_data(const uint8_t *eth, uint32_t len) {
+  if (sta.state != StaState::linked) {
+    stats.tx_drop++;
+    return false;
+  }
+  if (len > MT79_MAX_TX_DATA) {
+    stats.tx_drop++;
+    return false;
+  }
+
+  uint8_t frame[MT79_MAX_TX_DATA];
+  const uint32_t n =
+      sta_wrap_8023(eth, len, mac, sta_cfg.bssid, tx_seq++, frame, sizeof(frame));
+  if (n == 0) {
+    stats.tx_drop++;
+    return false;
+  }
+
+  TxParams p{};
+  p.is_ht = false;
+  p.rate_mbps = 54; /* a conservative basic rate; rate control comes later */
+  p.bw = (sta_cfg.width_mhz >= 80) ? 2 : ((sta_cfg.width_mhz >= 40) ? 1 : 0);
+  if (!transmit_ex(frame, n, p, kPeerWcid)) {
+    stats.tx_drop++;
+    return false;
+  }
+  sta.tx_data++;
+  return true;
+}
+
+/* Called from the RX drain for every management frame we receive. */
+void Device::sta_on_mgmt(const RxFrame &f) {
+  if (sta.state == StaState::idle || f.len < 24) return;
+  if (!is_from(f.data, sta_cfg.bssid)) return;
+
+  const uint8_t subtype = static_cast<uint8_t>((f.data[0] >> 4) & 0xf);
+
+  if (subtype == WLAN_FC_STYPE_AUTH && sta.state == StaState::auth_sent) {
+    uint16_t status = 0;
+    if (!sta_parse_auth(f.data, f.len, &status)) return;
+    sta.auth_rsp++;
+    sta.last_status = status;
+    if (status != WLAN_STATUS_SUCCESS) {
+      sta.state = StaState::failed;
+      Str s;
+      s.add("auth rejected, status ");
+      s.dec(status);
+      report(this, kTagSta, s);
+      return;
+    }
+    (void)sta_send_assoc();
+    return;
+  }
+
+  if (subtype == WLAN_FC_STYPE_ASSOC_RSP && sta.state == StaState::assoc_sent) {
+    uint16_t status = 0;
+    uint16_t aid = 0;
+    if (!sta_parse_assoc(f.data, f.len, &status, &aid)) return;
+    sta.assoc_rsp++;
+    sta.last_status = status;
+    if (status != WLAN_STATUS_SUCCESS) {
+      sta.state = StaState::failed;
+      Str s;
+      s.add("assoc rejected, status ");
+      s.dec(status);
+      report(this, kTagSta, s);
+      return;
+    }
+
+    sta.aid = aid;
+    sta.state = StaState::linked;
+    sta.rssi = f.dbm;
+    (void)sta_program_bss();
+
+    Str s;
+    s.add("associated: aid ");
+    s.dec(aid);
+    s.add(" rssi ");
+    s.dec(static_cast<uint32_t>(-f.dbm));
+    s.add(" dBm");
+    report(this, kTagSta, s);
+  }
+}
+
+/* Called from the RX drain for data frames: hands the payload to `sink8023`. */
+bool Device::sta_on_data(const RxFrame &f, Rx8023Sink sink, void *ctx) {
+  if (sink == nullptr) return false;
+
+  uint8_t out[MT79_MAX_TX_DATA];
+  uint32_t out_len = 0;
+  if (!sta_unwrap_to_8023(f.data, f.len, mac, out, sizeof(out), &out_len)) return false;
+
+  sta.rx_data++;
+  sink(ctx, out, out_len);
+  return true;
+}
+
+void Device::sta_tick() {
+  if (sta.state != StaState::auth_sent && sta.state != StaState::assoc_sent) return;
+  if (hal.now_us() < sta_next_retry_us) return;
+
+  if (sta.auth_sent + sta.assoc_sent >= kMaxRetries * 2) {
+    sta.state = StaState::failed;
+    sta.timeouts++;
+    Str s;
+    s.add("association timed out");
+    report(this, kTagSta, s);
+    return;
+  }
+
+  if (sta.state == StaState::auth_sent) {
+    (void)sta_send_auth();
+  } else {
+    (void)sta_send_assoc();
+  }
+}
+
+} // namespace mt79

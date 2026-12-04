@@ -131,6 +131,8 @@ private:
   /* Registration outcome, published to the IORegistry: the kernel log is a
    * ring buffer and is gone by the time anyone looks. */
   uint32_t fNetIfStage = 0; /* 0 none, 1 new failed, 2 init failed, 3 attach failed, 4 up */
+  bool fEnabled = false;    /* the stack has enabled the interface */
+  bool fDataPlane = true;   /* may be turned off with the mt79data boot-arg */
   bool fLinkUp = false;
   uint32_t fRxUp = 0;
   uint32_t fTxDown = 0;

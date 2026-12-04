@@ -168,10 +168,21 @@ bool com_mt79_driver::start(IOService *provider) {
    * createInterface(); building the interface before that fails inside
    * IOEthernetInterface::init because those properties are not there yet. */
   {
+    int data_on = 1;
+    PE_parse_boot_argn("mt79data", &data_on, sizeof(data_on));
+    fDataPlane = (data_on != 0);
+
     fNetIf = nullptr;
     if (attachInterface(&fNetIf, true) && fNetIf != nullptr) {
       fNetIfStage = 4;
-      IOLog("MT79: ethernet interface registered\n");
+      /* Only now is there an interface to hand frames to: connecting the sink
+       * any earlier means the core can call inputPacket() on a half-built
+       * interface, which is how the first attempt panicked. */
+      if (fDataPlane && fDev != nullptr) {
+        fDev->set_data_sink(&com_mt79_driver::rx8023Trampoline, this);
+      }
+      IOLog("MT79: ethernet interface registered (data plane %s)\n",
+            fDataPlane ? "on" : "off");
     } else {
       fNetIfStage = 3;
       IOLog("MT79: attachInterface failed\n");
@@ -211,6 +222,10 @@ bool com_mt79_driver::start(IOService *provider) {
 
 void com_mt79_driver::stop(IOService *provider) {
   if (fTimer != nullptr) fTimer->cancelTimeout();
+#if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  fEnabled = false;
+  if (fDev != nullptr) fDev->set_data_sink(nullptr, nullptr);
+#endif
 #if MT79_WITH_IO80211 || MT79_WITH_NETIF
   if (fNetIf != nullptr) {
     detachInterface(fNetIf, true);
@@ -387,11 +402,6 @@ bool com_mt79_driver::startCore() {
     return false;
   }
   IOLog("MT79: bring-up took %llu ms\n", (unsigned long long)((nowMicros() - t0) / 1000));
-
-#if MT79_WITH_NETIF && !MT79_WITH_IO80211
-  /* Data frames the core translates to 802.3 go straight up the stack. */
-  fDev->set_data_sink(&com_mt79_driver::rx8023Trampoline, this);
-#endif
 
   {
     /* MAC as text: several bring-up questions came down to "what address did
@@ -630,7 +640,10 @@ UInt32 com_mt79_driver::outputPacket(mbuf_t packet, void *param) {
   if (packet == nullptr) return kIOReturnOutputSuccess;
 
   UInt32 result = kIOReturnOutputDropped;
-  if (fDev != nullptr && fLock != nullptr) {
+  const bool usable = (mbuf_type(packet) != MBUF_TYPE_FREE) &&
+                      ((mbuf_flags(packet) & MBUF_PKTHDR) != 0);
+  if (usable && fDev != nullptr && fLock != nullptr &&
+      fDev->sta.state == mt79::StaState::linked) {
     const size_t total = mbuf_pkthdr_len(packet);
     const size_t len = (total != 0) ? total : mbuf_len(packet);
     if (len >= 14 && len <= mt79::MT79_MAX_TX_DATA) {
@@ -647,7 +660,7 @@ UInt32 com_mt79_driver::outputPacket(mbuf_t packet, void *param) {
   }
 
   if (result != kIOReturnOutputSuccess) fTxDropped++;
-  freePacket(packet);
+  if (mbuf_type(packet) != MBUF_TYPE_FREE) freePacket(packet);
   return result;
 }
 
@@ -659,11 +672,15 @@ IOReturn com_mt79_driver::getHardwareAddress(IOEthernetAddress *address) {
 
 IOReturn com_mt79_driver::enable(IONetworkInterface *interface) {
   (void)interface;
+  /* The stack is ready to receive; until this point inputPacket() has no
+   * business being called. */
+  fEnabled = true;
   return kIOReturnSuccess;
 }
 
 IOReturn com_mt79_driver::disable(IONetworkInterface *interface) {
   (void)interface;
+  fEnabled = false;
   return kIOReturnSuccess;
 }
 
@@ -694,15 +711,23 @@ IOReturn com_mt79_driver::setPromiscuousMode(bool active) {
 /* 802.3 frame from the core -> mbuf -> interface input queue. */
 void com_mt79_driver::rx8023Trampoline(void *ctx, const uint8_t *frame, uint32_t len) {
   auto *self = static_cast<com_mt79_driver *>(ctx);
-  if (self == nullptr || self->fNetIf == nullptr || frame == nullptr || len == 0) return;
+  if (self == nullptr || frame == nullptr || len == 0) return;
+  /* Nothing may reach the stack before the interface is enabled, and never
+   * after stop() has dropped the reference. */
+  if (!self->fEnabled || self->fNetIf == nullptr) return;
 
   mbuf_t packet = nullptr;
   if (mbuf_allocpacket(MBUF_DONTWAIT, len, nullptr, &packet) != 0 || packet == nullptr) return;
+  if ((mbuf_flags(packet) & MBUF_PKTHDR) == 0) {
+    mbuf_freem(packet); /* not a packet header mbuf: unusable as an input frame */
+    return;
+  }
   if (mbuf_copyback(packet, 0, len, frame, MBUF_DONTWAIT) != 0) {
     mbuf_freem(packet);
     return;
   }
 
+  /* inputPacket() takes ownership of the mbuf. */
   self->fNetIf->inputPacket(packet, len);
   self->fRxUp++;
 }

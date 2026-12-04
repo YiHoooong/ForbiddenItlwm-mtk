@@ -5,3 +5,6 @@ MT79.kext/
 # Firmware blobs are not redistributed (same policy as linux-firmware and
 # mtkradio). Fetch them with scripts/fetch_firmware.sh before building.
 firmware/*.bin
+
+# Crash artefacts kept locally (contain EFI config / build outputs)
+panic-*/

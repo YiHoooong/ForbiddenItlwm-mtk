@@ -227,6 +227,12 @@ void Device::sta_on_mgmt(const RxFrame &f) {
 bool Device::sta_on_data(const RxFrame &f, Rx8023Sink sink, void *ctx) {
   if (sink == nullptr) return false;
 
+  /* A station that is not associated has no data path. Handing the stack frames
+   * from an AP it never joined is wrong at the protocol level, and it also races
+   * with interface registration: the first attempt panicked in an mbuf validity
+   * check because frames were being delivered before enable() had been called. */
+  if (sta.state != StaState::linked) return false;
+
   uint8_t out[MT79_MAX_TX_DATA];
   uint32_t out_len = 0;
   if (!sta_unwrap_to_8023(f.data, f.len, mac, out, sizeof(out), &out_len)) return false;

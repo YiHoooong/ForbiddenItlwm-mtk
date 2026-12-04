@@ -9,6 +9,7 @@
 #include "mt79_mcu.h"
 #include "mt79_regs.h"
 #include "mt79_ring.h"
+#include "mt79_crypto.h"
 #include "mt79_sta.h"
 #include "mt79_txrx.h"
 #include "mt79_util.h"
@@ -204,6 +205,107 @@ void test_mcu_responses() {
   CHECK_EQ(status, 0);
 
   CHECK_EQ(mcu_rsp_seq(rsp, sizeof(rsp)), 0x5);
+}
+
+/* "a1b2..." -> bytes, for the standard test vectors. */
+uint32_t from_hex(const char *hex, uint8_t *out, uint32_t cap) {
+  uint32_t n = 0;
+  for (const char *p = hex; p[0] != '\0' && p[1] != '\0' && n < cap; p += 2) {
+    auto nib = [](char c) -> uint8_t {
+      if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+      if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+      if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+      return 0;
+    };
+    out[n++] = static_cast<uint8_t>((nib(p[0]) << 4) | nib(p[1]));
+  }
+  return n;
+}
+
+bool equals_hex(const uint8_t *data, uint32_t len, const char *hex) {
+  uint8_t want[128];
+  const uint32_t n = from_hex(hex, want, sizeof(want));
+  return n == len && memcmp(data, want, len) == 0;
+}
+
+void test_crypto() {
+  section("wpa2 crypto");
+
+  /* SHA-1, FIPS 180-1 vectors. */
+  uint8_t d[20];
+  crypto::sha1("abc", 3, d);
+  CHECK(equals_hex(d, 20, "a9993e364706816aba3e25717850c26c9cd0d89d"));
+  crypto::sha1("", 0, d);
+  CHECK(equals_hex(d, 20, "da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+  crypto::sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, d);
+  CHECK(equals_hex(d, 20, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+
+  /* HMAC-SHA1, RFC 2202 case 1 and 2. */
+  uint8_t key[20];
+  memset(key, 0x0b, sizeof(key));
+  crypto::hmac_sha1(key, sizeof(key), reinterpret_cast<const uint8_t *>("Hi There"), 8, d);
+  CHECK(equals_hex(d, 20, "b617318655057264e28bc0b6fb378c8ef146be00"));
+  crypto::hmac_sha1(reinterpret_cast<const uint8_t *>("Jefe"), 4,
+                    reinterpret_cast<const uint8_t *>("what do ya want for nothing?"), 28, d);
+  CHECK(equals_hex(d, 20, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"));
+
+  /* PBKDF2-HMAC-SHA1, RFC 6070. */
+  uint8_t dk[32];
+  memset(dk, 0, sizeof(dk));
+  crypto::pbkdf2_sha1(reinterpret_cast<const uint8_t *>("password"), 8,
+                      reinterpret_cast<const uint8_t *>("salt"), 4, 1, dk, 20);
+  CHECK(equals_hex(dk, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+  crypto::pbkdf2_sha1(reinterpret_cast<const uint8_t *>("password"), 8,
+                      reinterpret_cast<const uint8_t *>("salt"), 4, 4096, dk, 20);
+  CHECK(equals_hex(dk, 20, "4b007901b765489abead49d926f721d065a429c1"));
+
+  /* WPA2 PSK for passphrase "password" and SSID "IEEE" (IEEE 802.11 vector). */
+  uint8_t psk[32];
+  CHECK(crypto::wpa_psk("password", reinterpret_cast<const uint8_t *>("IEEE"), 4, psk));
+  CHECK(equals_hex(psk, 32,
+                   "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"));
+  CHECK(!crypto::wpa_psk("short", reinterpret_cast<const uint8_t *>("IEEE"), 4, psk));
+
+  /* AES-128, FIPS-197 appendix C.1. */
+  uint8_t k[16], pt[16], ct[16];
+  from_hex("000102030405060708090a0b0c0d0e0f", k, sizeof(k));
+  from_hex("00112233445566778899aabbccddeeff", pt, sizeof(pt));
+  crypto::aes128_encrypt_block(k, pt, ct);
+  CHECK(equals_hex(ct, 16, "69c4e0d86a7b0430d8cdb78070b4c55a"));
+  uint8_t back[16];
+  crypto::aes128_decrypt_block(k, ct, back);
+  CHECK(memcmp(back, pt, 16) == 0);
+
+  /* RFC 3394 key unwrap, 128-bit KEK. */
+  uint8_t kek[16], wrapped[24], plain[16];
+  uint32_t plain_len = 0;
+  from_hex("000102030405060708090a0b0c0d0e0f", kek, sizeof(kek));
+  from_hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", wrapped, sizeof(wrapped));
+  CHECK(crypto::aes128_unwrap(kek, wrapped, sizeof(wrapped), plain, &plain_len));
+  CHECK_EQ(plain_len, 16);
+  CHECK(equals_hex(plain, 16, "00112233445566778899aabbccddeeff"));
+  /* A single flipped byte must fail the integrity check, not return garbage. */
+  wrapped[5] ^= 0x01;
+  CHECK(!crypto::aes128_unwrap(kek, wrapped, sizeof(wrapped), plain, &plain_len));
+
+  /* PRF-512 output length: 64 bytes assembled from four HMACs. */
+  uint8_t ptk[64];
+  uint8_t zero32[32];
+  memset(zero32, 0, sizeof(zero32));
+  uint8_t a_nonce[32], s_nonce[32];
+  memset(a_nonce, 0xaa, sizeof(a_nonce));
+  memset(s_nonce, 0xbb, sizeof(s_nonce));
+  const uint8_t ap[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint8_t sta[6] = {0x02, 0x79, 0x79, 0x22, 0x10, 0x01};
+  crypto::derive_ptk(zero32, ap, sta, a_nonce, s_nonce, ptk);
+  uint8_t nonzero = 0;
+  for (int i = 0; i < 64; i++) nonzero |= ptk[i];
+  CHECK(nonzero != 0);
+  /* The nonce order is canonicalised inside the PRF, so swapping them must give
+   * the same key: both sides derive the PTK without knowing who sent which. */
+  uint8_t ptk2[64];
+  crypto::derive_ptk(zero32, ap, sta, s_nonce, a_nonce, ptk2);
+  CHECK(memcmp(ptk, ptk2, 64) == 0);
 }
 
 void test_sta_frames() {
@@ -571,6 +673,7 @@ void run_core_tests(const char *firmware_dir) {
   test_channels();
   test_mcu_encode();
   test_mcu_responses();
+  test_crypto();
   test_sta_frames();
   test_sniffer_payloads();
   test_chan_domain();

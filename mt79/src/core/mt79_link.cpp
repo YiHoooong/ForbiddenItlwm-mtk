@@ -97,7 +97,7 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
   if (retune) {
     Str e2;
     if (!set_channel(ch, sta_cfg.width_mhz, &e2)) return fail("retune failed");
-    hal.sleep_ms(200);
+    hal.sleep_ms(600);
   }
 
   /* The firmware will not transmit a unicast management frame to a peer it has
@@ -108,10 +108,10 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
      * be reproducible (it succeeds on the next try), so allow a couple of
      * attempts before declaring the association impossible. */
     bool programmed = false;
-    for (int attempt = 1; attempt <= 4 && !programmed; attempt++) {
+    for (int attempt = 1; attempt <= 5 && !programmed; attempt++) {
       programmed = sta_program_bss();
       program_tries = static_cast<uint32_t>(attempt);
-      if (!programmed && attempt < 4) hal.sleep_ms(150);
+      if (!programmed && attempt < 5) hal.sleep_ms(250);
     }
     if (!programmed) return fail("BSS/peer record programming failed");
   }

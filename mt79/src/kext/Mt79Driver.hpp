@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Mt79Driver.hpp - macOS kext glue for the MT7922 / MT7921 core.
+ *
+ * This layer owns exactly four things the core must not know about:
+ *   - the IOPCIDevice nub (BAR0 mapping, config space, bus master);
+ *   - DMA memory (one 6 MiB physically contiguous, 32-bit addressable arena);
+ *   - time (mach_absolute_time) and logging (IOLog);
+ *   - the polling work loop that drains the WFDMA rings.
+ *
+ * Milestone 1 does not register an IO80211 interface yet: it proves the
+ * hardware path (firmware boot, rings, tune, raw 802.11 TX/RX) and reports
+ * what it sees through the IORegistry and the kernel log.
+ */
+#ifndef MT79_DRIVER_HPP
+#define MT79_DRIVER_HPP
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/network/IOEthernetController.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/pci/IOPCIDevice.h>
+
+#include "mt79_dev.h"
+
+class com_mt79_driver : public IOService {
+  OSDeclareDefaultStructors(com_mt79_driver)
+
+public:
+  virtual bool init(OSDictionary *dictionary = nullptr) APPLE_KEXT_OVERRIDE;
+  virtual void free() APPLE_KEXT_OVERRIDE;
+  virtual IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+  virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+  virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                 OSDictionary *properties,
+                                 IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+
+  /* Shared with the debug user client. */
+  mt79::Device *device() const { return fDev; }
+  IOLock *deviceLock() const { return fLock; }
+
+  /* Called by the HAL shims below. */
+  uint32_t barRead(uint32_t off);
+  void barWrite(uint32_t off, uint32_t value);
+  uint64_t nowMicros();
+  void delayMicros(uint32_t us);
+  bool dmaAlloc(uint32_t bytes, uint32_t align, mt79::DmaBlock *out);
+  void *plainAlloc(uint32_t bytes);
+  void plainFree(void *ptr, uint32_t bytes);
+  void logLine(const char *msg);
+
+private:
+  bool mapBar();
+  bool setupDmaArena();
+  bool loadFirmwareImages();
+  bool startCore();
+  void stopCore();
+  void armTimer(uint32_t ms);
+
+  static void timerTrampoline(OSObject *owner, IOTimerEventSource *sender);
+  static void rxTrampoline(void *ctx, const mt79::RxFrame &frame);
+  void timerFired();
+  void onFrame(const mt79::RxFrame &frame);
+  void publishStats();
+
+  IOPCIDevice *fProvider = nullptr;
+  IOMemoryMap *fBarMap = nullptr;
+  volatile uint32_t *fBar = nullptr;
+  uint32_t fBarLength = 0;
+
+  IOBufferMemoryDescriptor *fArenaBuf = nullptr;
+  uint8_t *fArenaVA = nullptr;
+  uint64_t fArenaPA = 0;
+  uint32_t fArenaSize = 0;
+  uint32_t fArenaUsed = 0;
+
+  const uint8_t *fPatchBlob = nullptr;
+  uint32_t fPatchLen = 0;
+  const uint8_t *fRamBlob = nullptr;
+  uint32_t fRamLen = 0;
+
+  mt79::Device *fDev = nullptr;
+  IOLock *fLock = nullptr;
+  IOWorkLoop *fWorkLoop = nullptr;
+  IOTimerEventSource *fTimer = nullptr;
+
+  uint32_t fPollIntervalMs = 10;
+  uint32_t fPollRuns = 0;
+  uint32_t fFramesSeen = 0;
+  uint32_t fBeaconsSeen = 0;
+  uint32_t fLastPublishRuns = 0;
+  uint64_t fStartTime = 0;
+};
+
+#endif /* MT79_DRIVER_HPP */

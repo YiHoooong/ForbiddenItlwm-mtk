@@ -26,6 +26,7 @@
 #define MT79_UC_BSS 10
 #define MT79_UC_CONNECT 11
 #define MT79_UC_STA 12
+#define MT79_UC_DISCONNECT 13
 
 typedef struct {
   uint32_t addr;

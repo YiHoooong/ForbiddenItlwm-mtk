@@ -244,6 +244,10 @@ IOReturn com_mt79_userclient::externalMethod(uint32_t selector, IOExternalMethod
       if (out->value == 0) IOLog("MT79: connect failed: %s\n", err.c_str());
       break;
     }
+    case MT79_UC_DISCONNECT: {
+      dev->sta_disconnect();
+      break;
+    }
     case MT79_UC_STA: {
       if (args->structureOutputSize < sizeof(mt79_sta_info)) {
         ret = kIOReturnBadArgument;

@@ -38,12 +38,14 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
     return false;
   }
 
+  /* Mesh setups publish the same SSID from several BSSIDs with wildly
+   * different signal levels; the first match can be the weakest one, and an AP
+   * 60 dB down will not answer authentication. */
   const BssEntry *found = nullptr;
   for (uint32_t i = 0; i < bss.count; i++) {
     if (bss.entries[i].ssid_len == ssid_len &&
         memcmp(bss.entries[i].ssid, ssid, ssid_len) == 0) {
-      found = &bss.entries[i];
-      break;
+      if (found == nullptr || bss.entries[i].rssi > found->rssi) found = &bss.entries[i];
     }
   }
   if (found == nullptr) {
@@ -74,11 +76,23 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
     return false;
   }
 
+  /* The firmware will not transmit a unicast management frame to a peer it has
+   * no record for: BSS + peer STA records have to exist before the first
+   * authentication frame, not after association. */
+  if (!sta_program_bss()) {
+    set_err(err, "BSS/peer record programming failed");
+    return false;
+  }
+
   Str s;
   s.add("associating to ");
   s.add(reinterpret_cast<const char *>(ssid), ssid_len);
+  s.add(" bssid ");
+  s.mac(sta_cfg.bssid);
   s.add(" ch ");
   s.dec(ch);
+  s.add(" rssi -");
+  s.dec(static_cast<uint32_t>(-found->rssi));
   report(this, kTagSta, s);
 
   return sta_send_auth();
@@ -91,7 +105,7 @@ bool Device::sta_send_auth() {
 
   TxParams p{};
   p.rate_mbps = 6;
-  if (!transmit(frame, n, p)) return false;
+  if (!transmit_ex(frame, n, p, kPeerWcid)) return false;
 
   sta.auth_sent++;
   sta.state = StaState::auth_sent;
@@ -107,7 +121,7 @@ bool Device::sta_send_assoc() {
 
   TxParams p{};
   p.rate_mbps = 6;
-  if (!transmit(frame, n, p)) return false;
+  if (!transmit_ex(frame, n, p, kPeerWcid)) return false;
 
   sta.assoc_sent++;
   sta.state = StaState::assoc_sent;
@@ -211,6 +225,7 @@ void Device::sta_on_mgmt(const RxFrame &f) {
     sta.aid = aid;
     sta.state = StaState::linked;
     sta.rssi = f.dbm;
+    /* Re-program with the AID the AP assigned and the port opened. */
     (void)sta_program_bss();
 
     Str s;
@@ -240,6 +255,20 @@ bool Device::sta_on_data(const RxFrame &f, Rx8023Sink sink, void *ctx) {
   sta.rx_data++;
   sink(ctx, out, out_len);
   return true;
+}
+
+void Device::sta_disconnect() {
+  if (sta.state != StaState::idle) {
+    Str s;
+    s.add("disconnect (was state ");
+    s.dec(static_cast<uint32_t>(sta.state));
+    s.add(")");
+    report(this, kTagSta, s);
+  }
+  sta.state = StaState::idle;
+  sta.aid = 0;
+  sta.last_status = 0;
+  sta_next_retry_us = 0;
 }
 
 void Device::sta_tick() {

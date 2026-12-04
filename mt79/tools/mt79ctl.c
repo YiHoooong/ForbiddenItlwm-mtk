@@ -194,6 +194,9 @@ int main(int argc, char **argv) {
     cmd_connect(conn, argv[2], 0);
   } else if (strcmp(cmd, "connect!") == 0 && argc >= 3) {
     cmd_connect(conn, argv[2], 1);
+  } else if (strcmp(cmd, "disconnect") == 0) {
+    const kern_return_t kr = IOConnectCallStructMethod(conn, MT79_UC_DISCONNECT, NULL, 0, NULL, NULL);
+    printf("disconnect: %s\n", kr == KERN_SUCCESS ? "ok" : "failed");
   } else if (strcmp(cmd, "sta") == 0) {
     cmd_sta(conn);
   } else if (strcmp(cmd, "aps") == 0) {

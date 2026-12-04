@@ -206,6 +206,7 @@ struct Device {
   void learn_bss(const RxFrame &frame);
   void sta_on_mgmt(const RxFrame &frame);
   bool sta_on_data(const RxFrame &frame, Rx8023Sink sink, void *ctx);
+  void sta_disconnect();
   bool sta_send_auth();
   bool sta_send_assoc();
   bool sta_program_bss();

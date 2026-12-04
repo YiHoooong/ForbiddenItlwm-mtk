@@ -47,6 +47,7 @@ struct StaStatus {
   uint32_t timeouts = 0;
   uint32_t tx_data = 0;
   uint32_t rx_data = 0;
+  uint32_t eapol_rx = 0; /* 802.1X frames seen: the WPA2 handshake starting */
   int8_t rssi = -127;
 };
 

@@ -94,24 +94,23 @@ uint32_t build_auth_rsp(uint8_t *f, uint32_t cap, const uint8_t our[6], uint16_t
   return len;
 }
 
-/* Association response: capability, interval, status, aid. */
+/* Association response: capability, status, aid (no listen interval). */
 uint32_t build_assoc_rsp(uint8_t *f, uint32_t cap, const uint8_t our[6], uint16_t status,
                          uint16_t aid) {
   const uint8_t bssid[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
-  const uint32_t len = 24 + 8;
+  const uint32_t len = 24 + 6;
   if (cap < len) return 0;
   memset(f, 0, len);
   f[0] = 0x10;
   memcpy(f + 4, our, 6);
   memcpy(f + 10, bssid, 6);
   memcpy(f + 16, bssid, 6);
-  f[24] = 0x21;
-  f[25] = 0x04;
-  f[26] = 10;
-  f[28] = static_cast<uint8_t>(status & 0xff);
-  f[29] = static_cast<uint8_t>(status >> 8);
-  f[30] = static_cast<uint8_t>(aid & 0xff);
-  f[31] = static_cast<uint8_t>(0xc0 | (aid >> 8));
+  f[24] = 0x11; /* capability */
+  f[25] = 0x15;
+  f[26] = static_cast<uint8_t>(status & 0xff);
+  f[27] = static_cast<uint8_t>(status >> 8);
+  f[28] = static_cast<uint8_t>(aid & 0xff);
+  f[29] = static_cast<uint8_t>(0xc0 | (aid >> 8));
   return len;
 }
 
@@ -432,6 +431,7 @@ void flow_connect() {
   CHECK_EQ(dev->sta.tx_data, 1);
 
   /* Frame from the AP comes back up as 802.3. */
+  CHECK_EQ(dev->sta.state, StaState::linked);
   g_eth_frames = 0;
   uint8_t df[256];
   const uint32_t dlen = build_data_from_ds(df, sizeof(df), dev->mac);

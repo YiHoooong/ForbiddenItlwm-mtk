@@ -278,6 +278,19 @@ bool Device::sta_on_data(const RxFrame &f, Rx8023Sink sink, void *ctx) {
   if (!sta_unwrap_to_8023(f.data, f.len, mac, out, sizeof(out), &out_len)) return false;
 
   sta.rx_data++;
+
+  /* 802.1X (EAPOL) is visible before any key is installed; counting it is how we
+   * know the AP accepted us and expects a four-way handshake. */
+  if (out_len >= 14 && out[12] == 0x88 && out[13] == 0x8e) {
+    sta.eapol_rx++;
+    Str s2;
+    s2.add("EAPOL key frame received (");
+    s2.dec(sta.eapol_rx);
+    s2.add(")");
+    report(this, kTagSta, s2);
+    return true; /* not delivered: the handshake belongs to us, not to the stack */
+  }
+
   sink(ctx, out, out_len);
   return true;
 }

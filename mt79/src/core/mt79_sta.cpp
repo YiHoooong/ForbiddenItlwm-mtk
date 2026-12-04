@@ -17,7 +17,10 @@ constexpr uint32_t kMgmtHdrLen = 24;
 /* Fixed parameters each management body starts with. */
 constexpr uint32_t kAuthFixedLen = 6;      /* algorithm(2) seq(2) status(2) */
 constexpr uint32_t kAssocReqFixedLen = 4;  /* capability(2) interval(2) */
-constexpr uint32_t kAssocRspFixedLen = 6; /* capability, interval, status, aid */
+/* Association *response* body: capability(2) + status(2) + AID(2). The listen
+ * interval belongs to the request only -- reading it here shifts status onto the
+ * AID field and makes a successful association look like a failure. */
+constexpr uint32_t kAssocRspFixedLen = 6;
 
 constexpr uint16_t kListenInterval = 10; /* beacon intervals, 100 ms each */
 
@@ -108,11 +111,9 @@ bool sta_parse_assoc(const uint8_t *frame, uint32_t len, uint16_t *status, uint1
   if (frame == nullptr || len < kMgmtHdrLen + kAssocRspFixedLen) return false;
   if (frame[0] != kFcAssocRsp) return false;
   const uint8_t *body = frame + kMgmtHdrLen;
-  /* capability(0-1) interval(2-3) status(4-5) aid(6-7) */
-  if (status != nullptr) *status = read_le16(body + 4);
-  if (aid != nullptr) {
-    *aid = (len >= kMgmtHdrLen + 8) ? static_cast<uint16_t>(read_le16(body + 6) & 0x3fffu) : 0;
-  }
+  /* capability(0-1) status(2-3) aid(4-5) */
+  if (status != nullptr) *status = read_le16(body + 2);
+  if (aid != nullptr) *aid = static_cast<uint16_t>(read_le16(body + 4) & 0x3fffu);
   return true;
 }
 

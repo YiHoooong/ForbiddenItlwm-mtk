@@ -239,11 +239,11 @@ void test_sta_frames() {
   uint16_t aid = 0xffff;
   uint8_t rsp[64];
   memset(rsp, 0, sizeof(rsp));
-  rsp[0] = 0x10; /* association response */
-  rsp[24 + 4] = 0; /* status 0 */
-  rsp[24 + 5] = 0;
-  rsp[24 + 6] = 0x23; /* AID 0x123 | the two top bits the AP sets */
-  rsp[24 + 7] = 0xc1;
+  rsp[0] = 0x10; /* association response: capability, status, AID */
+  rsp[24 + 2] = 0; /* status 0 */
+  rsp[24 + 3] = 0;
+  rsp[24 + 4] = 0x23; /* AID 0x123 | the two top bits the AP sets */
+  rsp[24 + 5] = 0xc1;
   CHECK(sta_parse_assoc(rsp, sizeof(rsp), &status, &aid));
   CHECK_EQ(status, 0);
   CHECK_EQ(aid, 0x123);

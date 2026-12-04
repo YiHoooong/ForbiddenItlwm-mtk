@@ -21,7 +21,7 @@ CORE_OBJ       := $(patsubst $(CORE_DIR)/%.cpp,$(BUILD)/core/%.o,$(CORE_SRC))
 TEST_OBJ       := $(patsubst $(TEST_DIR)/%.cpp,$(BUILD)/test/%.o,$(TEST_SRC))
 TEST_BIN       := $(BUILD)/mt79_tests
 
-HOST_CXXFLAGS  := $(CXXSTD) $(OPT) $(WARN) -I$(CORE_DIR) -I$(TEST_DIR)
+HOST_CXXFLAGS  := $(CXXSTD) $(OPT) $(WARN) -MMD -MP -I$(CORE_DIR) -I$(TEST_DIR)
 
 .PHONY: all test kext clean host-info
 
@@ -82,7 +82,7 @@ KEXT_CXXFLAGS  := $(CXXSTD) -O2 -Wall -Wextra -Wno-unused-parameter \
                   -Wno-inconsistent-missing-override -Wno-deprecated-declarations \
                   -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-common -nostdinc++ \
                   -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 $(IO80211_DEFS) $(NETIF_DEFS) \
-                  -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC) \
+                  -MMD -MP -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC) \
                   -I$(KERNEL_HEADERS)
 
 kext: host-info firmware-blob

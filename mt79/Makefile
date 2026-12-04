@@ -99,10 +99,10 @@ kext: host-info firmware-blob
 	@if [ "$(IO80211)" != "1" ]; then \
 	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IO80211Family" \
 	    $(KEXT_BUNDLE)/Contents/Info.plist 2>/dev/null || true; \
-	  echo "  deps: kernel + IOPCIFamily + IONetworkFamily"; \
+	  echo "  deps: kernel + IOPCIFamily + IONetworkingFamily"; \
 	fi
 	@if [ "$(NETIF)" != "1" ] && [ "$(IO80211)" != "1" ]; then \
-	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IONetworkFamily" \
+	  /usr/libexec/PlistBuddy -c "Delete :OSBundleLibraries:com.apple.iokit.IONetworkingFamily" \
 	    $(KEXT_BUNDLE)/Contents/Info.plist 2>/dev/null || true; \
 	  echo "  deps: kernel + IOPCIFamily only (no network interface)"; \
 	fi

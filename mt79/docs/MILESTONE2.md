@@ -36,6 +36,39 @@ KDK 的 `PrivateHeaders` 里也没有（本机 KDK 只带内核和 dSYM）。所
 正确做法是这条路先不定义该宏（`outputStart` 属于收包主干，接数据面时再解决——那时需要真正的
 Xcode SDK 或私有头）。
 
+## 第 2 步尝试：vtable 对不上（已回退到编译开关后）
+
+把控制器改成 `IO80211Controller` 子类、`createInterface()` 返回 `IO80211Interface`、
+`attachInterface()` + `registerService()`，编译链接都通过。但内核在加载集合时拒绝了：
+
+```
+Malformed vtable.  Super class '__ZTV17IO80211Controller' has 463 entries
+                   vs subclass '__ZTV15com_mt79_driver' with 457 entries
+```
+
+**根因不是代码写错，是本机 SDK 比系统旧**：
+
+| | 版本 |
+|---|---|
+| 本机 SDK | `MacOSX26.5.sdk`（CommandLineTools） |
+| 运行系统 | macOS **26.7.3**（Darwin 25.6.0） |
+
+26.5 → 26.7.3 之间 IO80211Family 多了 **6 个虚函数**。这也解释了前面 `outputStart` 找不到声明——
+同一类「私有基类方法没进 SDK 头」。用旧头编译，虚表天生短 6 格；在子类里硬塞 6 个哑虚函数
+虽然能让计数对上，但系统调用那 6 个真方法时会跳到我们的哑函数上，属于定时炸弹。
+
+好消息：内核拒绝得很干净（**没有 panic**），只是不加载。
+
+**处理方式**：加了编译开关，默认关闭 IO80211 路径，保证 kext 能加载：
+
+```bash
+make kext              # 默认：里程碑 1 的行为（可加载）
+make kext IO80211=1    # 启用 IO80211 子类，需要匹配的 SDK
+```
+
+**解锁条件**：装 Xcode 26.7.x（或任何提供 26.7.x 版 `Kernel.framework` 私有头的 SDK），
+让 `IONetworkController` / `IO80211Controller` 的虚表与运行系统一致，再打开 `IO80211=1`。
+
 ## 需要实现的纯虚函数
 
 `IO80211Controller` 有 69 个 virtual，其中 5 个是纯虚：

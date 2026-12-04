@@ -26,17 +26,22 @@ trap 'rm -rf "$TMP"' EXIT
 nm -u "$BIN" | grep '^_' | sort -u > "$TMP/undef"
 nm -gU "$KERNEL" | awk '{print $3}' | grep '^_' | sort -u > "$TMP/kernel"
 
-# IOPCIDevice lives in com.apple.iokit.IOPCIFamily, whose binary is only in the
-# boot kernel collection on current macOS, so nm cannot see it. Everything it
-# provides starts with this prefix and is covered by the OSBundleLibraries entry.
-grep -v '^__ZN11IOPCIDevice' "$TMP/undef" > "$TMP/undef_kernel"
+# Some providers live in other kexts whose binaries are only inside the boot
+# kernel collection, so nm cannot see their exports. Each prefix below is covered
+# by an OSBundleLibraries entry:
+#   IOPCIDevice          -> com.apple.iokit.IOPCIFamily
+#   IO80211*             -> com.apple.iokit.IO80211Family
+#   IONetworkController  -> com.apple.iokit.IONetworkFamily
+#   IOEthernet*          -> com.apple.iokit.IONetworkFamily
+FAMILY_RE='IOPCIDevice|IO80211|IONetworkController|IOEthernet'
+grep -Ev "$FAMILY_RE" "$TMP/undef" > "$TMP/undef_kernel"
 
 comm -23 "$TMP/undef_kernel" "$TMP/kernel" > "$TMP/missing"
 
 undef_count=$(wc -l < "$TMP/undef" | tr -d ' ')
-ipci_count=$(grep -c '^__ZN11IOPCIDevice' "$TMP/undef" || true)
-resolved=$((undef_count - ipci_count))
-echo "imports: $undef_count ($ipci_count from IOPCIFamily, $resolved checked against the kernel)"
+family_count=$(grep -Ec "$FAMILY_RE" "$TMP/undef" || true)
+resolved=$((undef_count - family_count))
+echo "imports: $undef_count ($family_count from IOKit families, $resolved checked against the kernel)"
 
 if [ -s "$TMP/missing" ]; then
   echo "MISSING from kernel and declared libraries:"

@@ -23,11 +23,21 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/network/IOEthernetController.h>
 #include <IOKit/pci/IOPCIDevice.h>
+
+#if MT79_WITH_IO80211
+#include "IO80211Controller.h"
+#include "IO80211Interface.h"
+#endif
 
 #include "mt79_dev.h"
 
+#if MT79_WITH_IO80211
+class com_mt79_driver : public IO80211Controller {
+#else
 class com_mt79_driver : public IOService {
+#endif
   OSDeclareDefaultStructors(com_mt79_driver)
 
 public:
@@ -39,6 +49,25 @@ public:
   virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                                  OSDictionary *properties,
                                  IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+
+#if MT79_WITH_IO80211
+  /* IO80211 surface. Only the pure virtuals plus the few needed to get an
+   * interface registered are implemented; the rest inherits.
+   *
+   * Off by default: the SDK on this machine (MacOSX26.5) produces a vtable six
+   * slots shorter than the runtime IO80211Family of macOS 26.7.3, and the kernel
+   * rejects that at load time ("Malformed vtable"). See docs/MILESTONE2.md. */
+  virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
+  virtual bool configureInterface(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
+  virtual IOReturn getHardwareAddress(IOEthernetAddress *address) APPLE_KEXT_OVERRIDE;
+  virtual SInt32 apple80211Request(unsigned int request, int type, IO80211Interface *interface,
+                                   void *data) APPLE_KEXT_OVERRIDE;
+  virtual SInt32 stopDMA() APPLE_KEXT_OVERRIDE;
+  virtual UInt32 hardwareOutputQueueDepth(IO80211Interface *interface) APPLE_KEXT_OVERRIDE;
+  virtual SInt32 performCountryCodeOperation(IO80211Interface *interface,
+                                             IO80211CountryCodeOp op) APPLE_KEXT_OVERRIDE;
+  virtual SInt32 enableFeature(IO80211FeatureCode code, void *data) APPLE_KEXT_OVERRIDE;
+#endif
 
   /* Shared with the debug user client. */
   mt79::Device *device() const { return fDev; }
@@ -68,6 +97,10 @@ private:
   void onFrame(const mt79::RxFrame &frame);
   void publishStats();
 
+#if MT79_WITH_IO80211
+  IONetworkInterface *fNetIf = nullptr;
+  IO80211Interface *fInterface = nullptr;
+#endif
   IOPCIDevice *fProvider = nullptr;
   IOMemoryMap *fBarMap = nullptr;
   volatile uint32_t *fBar = nullptr;

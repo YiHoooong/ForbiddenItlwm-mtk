@@ -55,11 +55,27 @@ KERNEL_HEADERS := $(SDK)/System/Library/Frameworks/Kernel.framework/Headers
 KEXT_BUNDLE    := MT79.kext
 KEXT_BIN       := $(KEXT_BUNDLE)/Contents/MacOS/MT79
 KEXT_SRC       := $(wildcard src/kext/*.cpp) $(BUILD)/gen/Mt79FirmwareBlob.cpp
+# IO80211 private headers live in the parent repo (include/Airport). Keep
+# __PRIVATE_SPI__ undefined: it makes IO80211Controller.h declare an override
+# for IONetworkController::outputStart, which this SDK does not declare.
+# Off by default: the local SDK (MacOSX26.5) produces a vtable six slots shorter
+# than the runtime IO80211Family (26.7.3) and the kernel refuses to load that.
+# Build with `make kext IO80211=1` once a matching SDK is available.
+IO80211        ?= 0
+ifeq ($(IO80211),1)
+IO80211_INC    := -I../include/Airport -I../include
+IO80211_DEFS   := -DMT79_WITH_IO80211=1 -D__IO80211_TARGET=__MAC_26_0 -DAIRPORT \
+                  -DAIRPORT_WCL -DAIRPORT_VTD -DIO80211FAMILY_V2 -DIEEE80211_STA_ONLY
+else
+IO80211_INC    :=
+IO80211_DEFS   := -DMT79_WITH_IO80211=0
+endif
 KEXT_CXXFLAGS  := $(CXXSTD) -O2 -Wall -Wextra -Wno-unused-parameter \
                   -Wno-inconsistent-missing-override -Wno-deprecated-declarations \
                   -mkernel -fapple-kext -fno-rtti -fno-exceptions -fno-common -nostdinc++ \
-                  -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 \
-                  -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude -I$(KERNEL_HEADERS)
+                  -DKERNEL=1 -DKERNEL_PRIVATE=1 -D__KERNEL__=1 $(IO80211_DEFS) \
+                  -isysroot $(SDK) -I$(CORE_DIR) -Isrc/kext -Iinclude $(IO80211_INC) \
+                  -I$(KERNEL_HEADERS)
 
 kext: host-info firmware-blob
 	@mkdir -p $(BUILD)/kext $(KEXT_BUNDLE)/Contents/MacOS $(KEXT_BUNDLE)/Contents/Resources/firmware

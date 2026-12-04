@@ -7,9 +7,17 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
+#if MT79_WITH_IO80211
+#define super IO80211Controller
+#else
 #define super IOService
+#endif
 
+#if MT79_WITH_IO80211
+OSDefineMetaClassAndStructors(com_mt79_driver, IO80211Controller)
+#else
 OSDefineMetaClassAndStructors(com_mt79_driver, IOService)
+#endif
 
 namespace {
 
@@ -148,6 +156,28 @@ bool com_mt79_driver::start(IOService *provider) {
   fStartTime = nowMicros();
   armTimer(fPollIntervalMs);
 
+#if MT79_WITH_IO80211
+  /* Publish a Wi-Fi interface. Association is not implemented yet, so the
+   * interface exists but stays idle; this is what makes the driver visible to
+   * the networking stack (and to `ioreg -c IO80211Interface`). */
+  /* createInterface() records what it built, so if super::start() already asked
+   * for one we do not build a second. */
+  const bool created_here = (fNetIf == nullptr);
+  if (created_here) fNetIf = createInterface();
+
+  if (!created_here) {
+    fInterface = OSDynamicCast(IO80211Interface, fNetIf);
+    IOLog("MT79: super already created the interface\n");
+  } else if (fNetIf == nullptr || !attachInterface(&fNetIf, true)) {
+    IOLog("MT79: interface attach failed, continuing without IO80211 interface\n");
+    OSSafeReleaseNULL(fNetIf);
+  } else {
+    fInterface = OSDynamicCast(IO80211Interface, fNetIf);
+    fNetIf->registerService();
+    IOLog("MT79: IO80211 interface registered\n");
+  }
+#endif
+
   setProperty("MT79State", "running");
   registerService();
   IOLog("MT79: service registered, polling every %u ms\n", fPollIntervalMs);
@@ -156,6 +186,13 @@ bool com_mt79_driver::start(IOService *provider) {
 
 void com_mt79_driver::stop(IOService *provider) {
   if (fTimer != nullptr) fTimer->cancelTimeout();
+#if MT79_WITH_IO80211
+  if (fNetIf != nullptr) {
+    detachInterface(fNetIf, true);
+    OSSafeReleaseNULL(fNetIf);
+    fInterface = nullptr;
+  }
+#endif
   stopCore();
   if (fWorkLoop != nullptr) fWorkLoop->removeEventSource(fTimer);
   super::stop(provider);
@@ -502,3 +539,76 @@ void com_mt79_driver::publishStats() {
           fDev->stats.rx_beacons - fDev->beacons_at_scan_end);
   }
 }
+
+#if MT79_WITH_IO80211
+/* ------------------------------------------------------------------------ */
+/* IO80211 surface                                                          */
+/* ------------------------------------------------------------------------ */
+
+IONetworkInterface *com_mt79_driver::createInterface() {
+  auto *interface = new IO80211Interface;
+  if (interface == nullptr) return nullptr;
+  if (!interface->init(this)) {
+    interface->release();
+    return nullptr;
+  }
+  fNetIf = interface; /* so start() can tell whether one already exists */
+  return interface;
+}
+
+bool com_mt79_driver::configureInterface(IONetworkInterface *interface) {
+  if (!super::configureInterface(interface)) return false;
+
+  IONetworkData *data = interface->getNetworkData(kIONetworkStatsKey);
+  if (data == nullptr || data->getSize() != sizeof(IONetworkStats)) {
+    IOLog("MT79: unexpected network stats layout\n");
+  }
+  return true;
+}
+
+IOReturn com_mt79_driver::getHardwareAddress(IOEthernetAddress *address) {
+  if (address == nullptr) return kIOReturnBadArgument;
+  if (fDev == nullptr) return kIOReturnNotReady;
+  memcpy(address->bytes, fDev->mac, 6);
+  return kIOReturnSuccess;
+}
+
+/* Everything the Airport stack asks for lands here. Association, scan results
+ * and key installation are milestone 2 work; until then报告 unsupported so the
+ * UI degrades instead of hanging. */
+SInt32 com_mt79_driver::apple80211Request(unsigned int request, int type, IO80211Interface *interface,
+                                          void *data) {
+  (void)request;
+  (void)type;
+  (void)interface;
+  (void)data;
+  return kIOReturnUnsupported;
+}
+
+SInt32 com_mt79_driver::stopDMA() {
+  if (fDev != nullptr) fDev->shutdown();
+  return kIOReturnSuccess;
+}
+
+UInt32 com_mt79_driver::hardwareOutputQueueDepth(IO80211Interface *interface) {
+  (void)interface;
+  if (fDev == nullptr) return 0;
+  /* One free descriptor less than the ring: the same rule the TX path uses. */
+  uint32_t used = (fDev->tx_data.head + fDev->tx_data.count - fDev->tx_data.tail) % fDev->tx_data.count;
+  return (used + 1 < fDev->tx_data.count) ? (fDev->tx_data.count - used - 1) : 0;
+}
+
+SInt32 com_mt79_driver::performCountryCodeOperation(IO80211Interface *interface,
+                                                    IO80211CountryCodeOp op) {
+  (void)interface;
+  (void)op;
+  return kIOReturnSuccess; /* country is fixed to US by the MCU channel domain */
+}
+
+SInt32 com_mt79_driver::enableFeature(IO80211FeatureCode code, void *data) {
+  (void)code;
+  (void)data;
+  return kIOReturnUnsupported;
+}
+
+#endif /* MT79_WITH_IO80211 */

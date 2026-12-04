@@ -1,0 +1,70 @@
+# 里程碑 2：接入 IO80211
+
+目标：把现在这张「能吃能发原始 802.11 帧」的网卡，注册成 macOS 认识的 Wi-Fi 接口。
+
+## 已完成：第 1 步（头文件可用性已证明）
+
+用参考工程 `include/Airport/` 里的私有头，在本机（CLT SDK、无 Xcode）**内核态编译通过**。
+可复现脚本：`scripts/check_io80211_headers.sh`。
+
+必需的编译宏：
+
+```
+-D__IO80211_TARGET=__MAC_26_0     # 头文件按版本裁剪，不定义会直接 #error
+-DKERNEL=1 -D__KERNEL__=1 -DKERNEL_PRIVATE=1
+-DAIRPORT -DAIRPORT_WCL -DAIRPORT_VTD
+-DIO80211FAMILY_V2 -DIEEE80211_STA_ONLY
+-std=c++14                       # 参考工程用 14，不是 17
+```
+
+### 坑：不要定义 `__PRIVATE_SPI__`
+
+`IO80211Controller.h` 里有：
+
+```cpp
+#ifdef __PRIVATE_SPI__
+    virtual IOReturn outputStart(IONetworkInterface *, UInt) APPLE_KEXT_OVERRIDE;
+#endif
+```
+
+`outputStart` 是 `IONetworkController` 的私有 SPI。CLT SDK 的
+`Kernel.framework/Headers/IOKit/network/IONetworkController.h` 里**没有这个声明**（被裁剪），
+KDK 的 `PrivateHeaders` 里也没有（本机 KDK 只带内核和 dSYM）。所以一旦定义 `__PRIVATE_SPI__`，
+编译器会报 `'outputStart' marked 'override' but does not override any member functions`。
+
+不能靠「在子类里补声明」绕过：那会**多加一个虚表槽**，系统按真实 vtable 调用时直接跑飞。
+正确做法是这条路先不定义该宏（`outputStart` 属于收包主干，接数据面时再解决——那时需要真正的
+Xcode SDK 或私有头）。
+
+## 需要实现的纯虚函数
+
+`IO80211Controller` 有 69 个 virtual，其中 5 个是纯虚：
+
+| 方法 | 打算怎么实现 |
+|---|---|
+| `apple80211Request(unsigned int, int, IO80211Interface*, void*)` | 先返回 `kIOReturnUnsupported`，再按 `SIOCSA80211/SIOCGA80211` 子命令逐个填（scan、channel、ssid…） |
+| `stopDMA()` | 调 `Device::shutdown()` |
+| `hardwareOutputQueueDepth(IO80211Interface*)` | 返回 TX 环空闲槽位数 |
+| `performCountryCodeOperation(...)` | 先返回 0（国家码目前由 MCU chan domain 固定成 US） |
+| `enableFeature(...)` | 先返回 unsupported |
+
+## 后续步骤
+
+1. **控制器骨架**：`com_mt79_driver` 从 `IOService` 改为 `IO80211Controller` 子类，
+   在 `start()` 里 `createInterface()` + `registerService()`，目标是在
+   `ioreg -c IO80211Interface` 里看到实例、系统设置里出现 Wi-Fi 项（此时连不上是正常的）。
+2. **链接依赖**：`Info.plist` 加 `com.apple.iokit.IO80211Family`；符号校验脚本里把它加入
+   与 `IOPCIFamily` 同样的白名单（这两个 kext 的二进制只在启动内核集合里，`nm` 看不到）。
+3. **扫描**：改用固件 scan（`MCU_UNI_CMD_SCAN_REQ` = 0x16）拿结构化结果，
+   替代现在自己扫信道 + 数 beacon 的做法。
+4. **关联 + 四次握手**：`STA_REC` 换成真实 AP 的 BSSID/WCID，WTBL 写 HT/VHT 能力，
+   密钥走 MCU `SET_KEY`（mtkradio 未覆盖，需照 mt76 补）。
+5. **数据面**：`outputPacket` → `transmit_ex()`；RX → `inputPacket`。
+   这一步需要 `outputStart`，也就是上面那个私有头问题必须先解决。
+
+## 风险
+
+- IO80211 是私有 API，**每个 macOS 大版本都要重新对表**（这正是 ForbiddenItlwm 要维护多套 kext 的原因）。
+  头文件取自参考工程，对应 macOS 26.x，与本机 26.7.3 匹配。
+- 一旦接入 IO80211，`start()` 失败可能导致系统设置里出现「Wi-Fi 硬件未安装」的状态，
+  调试时要有回退路径（OpenCore 里把该注入项 `Enabled=false` 即可）。

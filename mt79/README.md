@@ -105,7 +105,11 @@ docs/          架构与测试说明
 5. **暂不做 split A-MSDU 重组与 Block Ack**。这两块是 AWDL 阶段（里程碑 3）的活；现在遇到就计数丢弃。
 
 细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，测试与真机检查清单见
-[docs/TESTING.md](docs/TESTING.md)。
+[docs/TESTING.md](docs/TESTING.md)，里程碑 2（IO80211 接入）的准备与已知坑见
+[docs/MILESTONE2.md](docs/MILESTONE2.md)。
+
+> 本目录是 `ForbiddenItlwm-mtk` 仓库的子项目。固件 blob 不入库，构建前跑
+> `scripts/fetch_firmware.sh`。
 
 ## 许可证
 

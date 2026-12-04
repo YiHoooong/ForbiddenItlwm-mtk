@@ -113,21 +113,42 @@ IOService *com_mt79_driver::probe(IOService *provider, SInt32 *score) {
 }
 
 bool com_mt79_driver::start(IOService *provider) {
-  if (!super::start(provider)) {
-#if MT79_WITH_IO80211
-    IOLog("MT79: IO80211Controller::start refused; work loop was %p\n", fWorkLoop);
-#endif
-    return false;
-  }
-
   /* Safety gate: `mt79=0` in boot-args makes the driver do nothing at all, so a
-   * bad bring-up can never lock the machine out of a normal boot. */
+   * bad bring-up can never lock the machine out of a normal boot. Checked before
+   * anything else, including the Airport work loop. */
   int enable = 1;
   PE_parse_boot_argn("mt79", &enable, sizeof(enable));
   if (enable == 0) {
     IOLog("MT79: disabled by boot-arg mt79=0, not touching the device\n");
     return false;
   }
+
+#if MT79_WITH_IO80211
+  /* The Airport family does not create the work loop for us. IONetworkController
+   * ::start() calls createWorkLoop() and returns false when it gets nothing, and
+   * IO80211Controller implements createWorkLoop() as a tail call into
+   * createWorkQueue(), whose body is `xor eax, eax; ret`. Building the loop here,
+   * before super::start(), also matches the order the reference driver uses: it
+   * puts its CC log pipes on this loop and only then lets the family chain run. */
+  if (!createWorkQueue()) {
+    IOLog("MT79: cannot create the Airport work queue\n");
+    return false;
+  }
+  IOLog("MT79: work loop %p ready before super::start\n", fWorkLoop);
+#endif
+
+#if MT79_WITH_IO80211
+  IOLog("MT79: entering IO80211Controller::start\n");
+#endif
+  if (!super::start(provider)) {
+#if MT79_WITH_IO80211
+    IOLog("MT79: IO80211Controller::start refused; work loop was %p\n", fWorkLoop);
+#endif
+    return false;
+  }
+#if MT79_WITH_IO80211
+  IOLog("MT79: IO80211Controller::start returned true\n");
+#endif
 
   fProvider = OSDynamicCast(IOPCIDevice, provider);
   if (fProvider == nullptr) {
@@ -162,6 +183,21 @@ bool com_mt79_driver::start(IOService *provider) {
     IOLog("MT79: cannot create poll timer\n");
     return false;
   }
+
+  /* Staged bring-up. A lock-up gives no log at all, so "did the family chain
+   * pass?" and "did the device come up?" have to be two separate boots.
+   * mt79stage=0 stops right after super::start() with the device untouched,
+   * 1 adds firmware + core, 2 is the full path. The default is 0 on the Airport
+   * build: an unpowered controller cannot hang the machine. */
+  int stage = MT79_WITH_IO80211 ? 0 : 2;
+  PE_parse_boot_argn("mt79stage", &stage, sizeof(stage));
+  setProperty("MT79Stage", (uint64_t)stage, 32);
+  if (stage < 1) {
+    IOLog("MT79: mt79stage=%d, family chain passed, device left untouched\n", stage);
+    registerService();
+    return true;
+  }
+  IOLog("MT79: mt79stage=%d, starting firmware and core\n", stage);
 
   if (!loadFirmwareImages()) return false;
   if (!startCore()) return false;

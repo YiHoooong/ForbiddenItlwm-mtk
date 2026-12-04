@@ -92,7 +92,17 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
   /* The firmware will not transmit a unicast management frame to a peer it has
    * no record for: BSS + peer STA records have to exist before the first
    * authentication frame, not after association. */
-  if (!sta_program_bss()) return fail("BSS/peer record programming failed");
+  {
+    /* The firmware refuses the first peer add after a BSS change often enough to
+     * be reproducible (it succeeds on the next try), so allow a couple of
+     * attempts before declaring the association impossible. */
+    bool programmed = false;
+    for (int attempt = 1; attempt <= 3 && !programmed; attempt++) {
+      programmed = sta_program_bss();
+      if (!programmed && attempt < 3) hal.sleep_ms(20);
+    }
+    if (!programmed) return fail("BSS/peer record programming failed");
+  }
 
   Str s;
   s.add("associating to ");
@@ -154,6 +164,12 @@ bool Device::sta_program_bss() {
     report(this, kTagSta, err);
     return false;
   }
+
+  /* Changing the BSS record invalidates the peer context the firmware built at
+   * bring-up, so the broadcast entry is re-registered first; without it the
+   * first peer add after a BSS change is refused (UNI 0x03). */
+  const McuStaRecBasic bcast = mcu_make_sta_rec_broadcast();
+  (void)mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &bcast, sizeof(bcast), &err);
 
   const McuStaRecBasic peer = mcu_make_sta_rec_peer(sta_cfg.wcid, sta_cfg.bssid, sta.aid);
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &peer, sizeof(peer), &err)) {

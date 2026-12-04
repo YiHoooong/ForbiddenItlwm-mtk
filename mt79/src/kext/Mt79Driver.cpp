@@ -83,6 +83,10 @@ void com_mt79_driver::free() {
     fTimer->release();
     fTimer = nullptr;
   }
+#if MT79_WITH_IO80211
+  /* Before the work loop: the fault reporter holds a reference to it. */
+  freeCCLogs();
+#endif
   if (fWorkLoop != nullptr) {
     fWorkLoop->release();
     fWorkLoop = nullptr;
@@ -187,7 +191,16 @@ bool com_mt79_driver::start(IOService *provider) {
 #endif
 
 #if MT79_WITH_IO80211
-  IOLog("MT79: entering IO80211Controller::start\n");
+  /* The family reads getLogger()/getLogPipes() during start(), so the pipes
+   * have to exist before the call. Building them after is useless. */
+  if (!initCCLogs()) {
+    IOLog("MT79: cannot build the Airport control-path plumbing\n");
+    provider->setProperty("MT79Start", "cclogs-failed");
+    return false;
+  }
+  provider->setProperty("MT79Start", "cclogs-ok");
+  IOLog("MT79: control path ready (logger %p, reporter %p), entering IO80211Controller::start\n",
+        fLogger, fFaultReporter);
   /* Dead-man switch. A hang inside the family chain leaves nothing at all
    * behind: no panic report, no nvram record, no log entry (measured -- this
    * kext's IOLog never reaches either console or unified log). So do not wait
@@ -984,9 +997,122 @@ IOReturn com_mt79_driver::setGET_DEBUG_INFO(IO80211SkywalkInterface *interface,
   return kIOReturnUnsupported;
 }
 
-CCLogStream *com_mt79_driver::getLogger() const { return nullptr; }
+/* ------------------------------------------------------------------------ */
+/* Airport control path (CoreCapture pipes, log stream, fault reporter)      */
+/* ------------------------------------------------------------------------ */
 
-CommonFaultReporter *com_mt79_driver::getFaultReporterFromDriver() { return nullptr; }
+/* Ported from the reference driver's initCCLogs(). The shapes matter more than
+ * the names: the pipe whose log_data_type is 1 feeds the logger, the one with
+ * log_data_type 0 carries datapath events, and the 128-byte one carries state
+ * snapshots and backs the fault reporter. */
+bool com_mt79_driver::initCCLogs() {
+  if (fWorkLoop == nullptr) return false;
+
+  if (fLogPipe == nullptr) {
+    CCPipeOptions opts = {};
+    opts.pipe_type = 0;
+    opts.log_data_type = 1;
+    opts.pipe_size = 0x200000;
+    opts.min_log_size_notify = 0xccccc;
+    opts.notify_threshold = 1000;
+    strlcpy(opts.file_name, "Mt79_Logs", sizeof(opts.file_name));
+    snprintf(opts.name, sizeof(opts.name), "wlan%d", 0);
+    strlcpy(opts.directory_name, "WiFi", sizeof(opts.directory_name));
+    opts.pad9 = 0x1000000;
+    opts.pad10 = 2;
+    opts.file_options = 0;
+    opts.log_policy = 0;
+    fLogPipe = CCPipe::withOwnerNameCapacity(this, "com.mt79.driver", "DriverLogs", &opts);
+    if (fLogPipe == nullptr || !fLogPipe->CCPipe::startPipe()) return false;
+  }
+
+  if (fLogger == nullptr) {
+    CCStreamOptions streamOpts = {};
+    CCStream *stream = CCStream::withPipeAndName(fLogPipe, "MT79", &streamOpts);
+    fLogger = OSDynamicCast(CCLogStream, stream);
+    if (fLogger == nullptr) {
+      OSSafeReleaseNULL(stream);
+      return false;
+    }
+  }
+
+  if (fEventPipe == nullptr) {
+    CCPipeOptions opts = {};
+    opts.pipe_type = 0;
+    opts.log_data_type = 0;
+    opts.pipe_size = 0x200000;
+    opts.min_log_size_notify = 0xccccc;
+    opts.notify_threshold = 1000;
+    strlcpy(opts.file_name, "Mt79_Datapath", sizeof(opts.file_name));
+    strlcpy(opts.directory_name, "WiFi", sizeof(opts.directory_name));
+    /* The reference passes these two halves as a single 64-bit constant. */
+    opts.pad9 = 0x2;
+    opts.pad10 = 0x02800000;
+    fEventPipe = CCPipe::withOwnerNameCapacity(this, "com.mt79.driver", "DatapathEvents", &opts);
+    if (fEventPipe == nullptr || !fEventPipe->CCPipe::startPipe()) return false;
+  }
+
+  if (fSnapPipe == nullptr) {
+    CCPipeOptions opts = {};
+    opts.pipe_type = 0x200000001ULL;
+    opts.log_data_type = 2;
+    opts.pipe_size = 128;
+    strlcpy(opts.file_name, "StateSnapshots", sizeof(opts.file_name));
+    strlcpy(opts.name, "0", sizeof(opts.name));
+    strlcpy(opts.directory_name, "WiFi", sizeof(opts.directory_name));
+    fSnapPipe = CCPipe::withOwnerNameCapacity(this, "com.mt79.driver", "StateSnapshots", &opts);
+    if (fSnapPipe == nullptr || !fSnapPipe->CCPipe::startPipe()) return false;
+  }
+
+  if (fFaultReporter == nullptr) {
+    if (fFaultStream == nullptr) {
+      CCStreamOptions faultOpts = {};
+      faultOpts.stream_type = 1;
+      faultOpts.console_level = 0xFFFFFFFFFFFFFFFFULL;
+      fFaultStream = CCStream::withPipeAndName(fSnapPipe, "FaultReporter", &faultOpts);
+      if (fFaultStream == nullptr) return false;
+    }
+    CCDataStream *data = OSDynamicCast(CCDataStream, fFaultStream);
+    if (data == nullptr) return false;
+    CCFaultReporter *core = CCFaultReporter::withStreamWorkloop(data, fWorkLoop);
+    if (core == nullptr) return false;
+    fFaultReporter = IO80211FaultReporter::allocWithParams(core);
+    if (fFaultReporter == nullptr) return false;
+  }
+
+  return true;
+}
+
+void com_mt79_driver::freeCCLogs() {
+  OSSafeReleaseNULL(fFaultReporter);
+  OSSafeReleaseNULL(fFaultStream);
+  OSSafeReleaseNULL(fLogger);
+  OSSafeReleaseNULL(fSnapPipe);
+  OSSafeReleaseNULL(fEventPipe);
+  OSSafeReleaseNULL(fLogPipe);
+}
+
+CCLogStream *com_mt79_driver::getLogger() const { return fLogger; }
+
+CommonFaultReporter *com_mt79_driver::getFaultReporterFromDriver() { return fFaultReporter; }
+
+bool com_mt79_driver::getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
+                                  CCPipe **snapshotsPipe) {
+  bool any = false;
+  if (logPipe != nullptr) {
+    *logPipe = fLogPipe;
+    any = any || (fLogPipe != nullptr);
+  }
+  if (eventPipe != nullptr) {
+    *eventPipe = fEventPipe;
+    any = any || (fEventPipe != nullptr);
+  }
+  if (snapshotsPipe != nullptr) {
+    *snapshotsPipe = fSnapPipe;
+    any = any || (fSnapPipe != nullptr);
+  }
+  return any;
+}
 
 /* ------------------------------------------------------------------------ */
 /* Work loop                                                                */

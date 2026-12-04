@@ -35,6 +35,17 @@
  * the plain IO80211Controller.h lacks. Including the latter directly is what
  * produced a vtable six slots shorter than the running family. */
 #include "Apple80211.h"
+
+/* The Airport family's control path is built on CoreCapture pipes: start()
+ * calls the virtual getLogger() before it does anything else, stores the
+ * result in a file-scope global, and every later stage (createIOReporters,
+ * setupControlPathLogging, findAndAttachToFaultReporter) reads that global.
+ * Returning nullptr there is not "quietly unsupported" -- it hands the family
+ * a null logger. These are the pieces the reference driver builds first. */
+#include "CCPipe.h"
+#include "CCStream.h"
+#include "CCLogStream.h"
+#include "FaultReporter.h"
 #endif
 
 #include "mt79_dev.h"
@@ -108,6 +119,13 @@ public:
                                      apple80211_debug_command *data) APPLE_KEXT_OVERRIDE;
   virtual CCLogStream *getLogger() const APPLE_KEXT_OVERRIDE;
   virtual CommonFaultReporter *getFaultReporterFromDriver() APPLE_KEXT_OVERRIDE;
+  virtual bool getLogPipes(CCPipe **logPipe, CCPipe **eventPipe,
+                           CCPipe **snapshotsPipe) APPLE_KEXT_OVERRIDE;
+
+  /* Builds the pipes, the log stream and the fault reporter. Must run before
+   * super::start(), because that call is what consumes them. */
+  bool initCCLogs();
+  void freeCCLogs();
 
   /* The work loop has to come from the driver: IO80211Controller's own
    * createWorkQueue()/getWorkQueue() are `return 0` stubs, and its
@@ -193,6 +211,16 @@ private:
   IOTimerEventSource *fTimer = nullptr;
   /* Fires only if super::start() never returns; see start(). */
   IOTimerEventSource *fStartGuard = nullptr;
+
+#if MT79_WITH_IO80211
+  /* Control-path plumbing the Airport family expects to already exist. */
+  CCPipe *fLogPipe = nullptr;
+  CCPipe *fEventPipe = nullptr;
+  CCPipe *fSnapPipe = nullptr;
+  CCLogStream *fLogger = nullptr;
+  CCStream *fFaultStream = nullptr;
+  CommonFaultReporter *fFaultReporter = nullptr;
+#endif
 
   uint32_t fPollIntervalMs = 10;
   uint32_t fPollRuns = 0;

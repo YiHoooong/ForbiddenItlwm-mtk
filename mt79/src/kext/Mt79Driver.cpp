@@ -163,23 +163,21 @@ bool com_mt79_driver::start(IOService *provider) {
   armTimer(fPollIntervalMs);
 
 #if MT79_WITH_NETIF && !MT79_WITH_IO80211
-  /* Publish an Ethernet interface. macOS treats this card as a wired port; the
-   * 802.11 association underneath is ours. */
+  /* Register the Ethernet interface. attachInterface() prepares the controller
+   * (publishing kIOPacketFilters and kIOMACAddress), then calls our
+   * createInterface(); building the interface before that fails inside
+   * IOEthernetInterface::init because those properties are not there yet. */
   {
-    auto *iface = new IOEthernetInterface;
-    if (iface != nullptr && iface->init(this)) {
-      fNetIf = iface;
-      if (attachInterface(&fNetIf, true)) {
-        fNetIf->registerService();
-        IOLog("MT79: ethernet interface registered\n");
-      } else {
-        IOLog("MT79: attachInterface failed\n");
-        OSSafeReleaseNULL(fNetIf);
-      }
+    fNetIf = nullptr;
+    if (attachInterface(&fNetIf, true) && fNetIf != nullptr) {
+      fNetIfStage = 4;
+      IOLog("MT79: ethernet interface registered\n");
     } else {
-      IOLog("MT79: IOEthernetInterface init failed\n");
-      if (iface != nullptr) iface->release();
+      fNetIfStage = 3;
+      IOLog("MT79: attachInterface failed\n");
+      OSSafeReleaseNULL(fNetIf);
     }
+    setProperty("MT79NetIfStage", fNetIfStage, 32);
   }
 #endif
 
@@ -395,6 +393,19 @@ bool com_mt79_driver::startCore() {
   fDev->set_data_sink(&com_mt79_driver::rx8023Trampoline, this);
 #endif
 
+  {
+    /* MAC as text: several bring-up questions came down to "what address did
+     * the firmware actually give us". */
+    char m[18];
+    for (int i = 0; i < 6; i++) {
+      static const char kHex[] = "0123456789abcdef";
+      m[i * 3] = kHex[(fDev->mac[i] >> 4) & 0xf];
+      m[i * 3 + 1] = kHex[fDev->mac[i] & 0xf];
+      m[i * 3 + 2] = (i == 5) ? '\0' : ':';
+    }
+    setProperty("MT79Mac", m);
+  }
+
   setProperty("MT79ChipId", fDev->chip_id, 32);
   setProperty("MT79HwRev", fDev->hw_rev, 32);
   setProperty("MT79Channel", static_cast<uint32_t>(fDev->channel), 32);
@@ -595,6 +606,20 @@ void com_mt79_driver::publishStats() {
 /* ------------------------------------------------------------------------ */
 /* IOEthernetController surface                                            */
 /* ------------------------------------------------------------------------ */
+
+IONetworkInterface *com_mt79_driver::createInterface() {
+  auto *iface = new IOEthernetInterface;
+  if (iface == nullptr) return nullptr;
+  if (!iface->init(this)) {
+    iface->release();
+    return nullptr;
+  }
+  return iface;
+}
+
+bool com_mt79_driver::configureInterface(IONetworkInterface *interface) {
+  return super::configureInterface(interface);
+}
 
 UInt32 com_mt79_driver::outputPacket(mbuf_t packet, void *param) {
   (void)param;

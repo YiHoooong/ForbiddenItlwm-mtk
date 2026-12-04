@@ -55,7 +55,11 @@ public:
                                  IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 
 #if MT79_WITH_NETIF && !MT79_WITH_IO80211
-  /* IOEthernetController surface. */
+  /* IOEthernetController surface. createInterface()/configureInterface() are
+   * called by attachInterface() *after* it has published the packet-filter and
+   * MAC-address properties, which IOEthernetInterface::init() requires. */
+  virtual IONetworkInterface *createInterface() APPLE_KEXT_OVERRIDE;
+  virtual bool configureInterface(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
   virtual UInt32 outputPacket(mbuf_t packet, void *param) APPLE_KEXT_OVERRIDE;
   virtual IOReturn getHardwareAddress(IOEthernetAddress *address) APPLE_KEXT_OVERRIDE;
   virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
@@ -124,6 +128,9 @@ private:
   IO80211Interface *fInterface = nullptr;
 #endif
 #if MT79_WITH_NETIF && !MT79_WITH_IO80211
+  /* Registration outcome, published to the IORegistry: the kernel log is a
+   * ring buffer and is gone by the time anyone looks. */
+  uint32_t fNetIfStage = 0; /* 0 none, 1 new failed, 2 init failed, 3 attach failed, 4 up */
   bool fLinkUp = false;
   uint32_t fRxUp = 0;
   uint32_t fTxDown = 0;

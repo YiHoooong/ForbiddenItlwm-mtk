@@ -33,6 +33,7 @@ struct StaConfig {
   uint8_t ssid_len = 0;
   uint8_t channel = 0;
   uint16_t width_mhz = 20;
+  uint8_t wcid = 1; /* peer STA record index used for this association */
 };
 
 struct StaStatus {

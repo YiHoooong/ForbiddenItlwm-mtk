@@ -36,7 +36,14 @@ uint32_t sta_build_auth(uint8_t *buf, uint32_t cap, const uint8_t sa[6], const u
   memcpy(buf + 16, bssid, 6);
   buf[22] = static_cast<uint8_t>(sta_seq_field(seq) & 0xff);
   buf[23] = static_cast<uint8_t>(sta_seq_field(seq) >> 8);
-  /* algorithm 0 (open), transaction 1, status 0 -- buffer is already zeroed. */
+  /* algorithm 0 (open system) */
+  buf[kMgmtHdrLen + 0] = 0;
+  buf[kMgmtHdrLen + 1] = 0;
+  /* transaction sequence 1: an auth request with sequence 0 is invalid and a
+   * real AP answers it with a failure status instead of proceeding. */
+  buf[kMgmtHdrLen + 2] = 1;
+  buf[kMgmtHdrLen + 3] = 0;
+  /* status 0 (already zeroed) */
   return len;
 }
 

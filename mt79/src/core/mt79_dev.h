@@ -153,6 +153,9 @@ struct Device {
   StaConfig sta_cfg{};
   StaStatus sta{};
   uint16_t tx_seq = 0;
+  /* Peer STA record index. The firmware refuses to add a second record at an
+   * index that is already taken, so each association uses the next slot. */
+  uint8_t peer_wcid = 1;
   uint64_t sta_next_retry_us = 0;
   Rx8023Sink sink8023 = nullptr;
   void *sink8023_ctx = nullptr;

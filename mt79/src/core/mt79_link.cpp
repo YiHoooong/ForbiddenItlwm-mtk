@@ -20,7 +20,8 @@ namespace {
 constexpr uint32_t kAuthRetryMs = 500;
 constexpr uint32_t kAssocRetryMs = 1000;
 constexpr uint32_t kMaxRetries = 5;
-constexpr uint8_t kPeerWcid = 1;
+constexpr uint8_t kPeerWcidFirst = 1;
+constexpr uint8_t kPeerWcidLast = 7; /* WTBL slots a client may use */
 
 bool is_from(const uint8_t *frame, const uint8_t addr[6]) {
   return memcmp(frame + 10, addr, 6) == 0;
@@ -63,6 +64,8 @@ bool Device::sta_connect(const uint8_t *ssid, uint8_t ssid_len, Str *err, bool f
 
   sta = StaStatus{};
   memset(&sta_cfg, 0, sizeof(sta_cfg));
+  sta_cfg.wcid = peer_wcid;
+  peer_wcid = (peer_wcid >= kPeerWcidLast) ? kPeerWcidFirst : static_cast<uint8_t>(peer_wcid + 1);
   memcpy(sta_cfg.bssid, found->bssid, 6);
   memcpy(sta_cfg.ssid, ssid, ssid_len);
   sta_cfg.ssid_len = ssid_len;
@@ -105,7 +108,7 @@ bool Device::sta_send_auth() {
 
   TxParams p{};
   p.rate_mbps = 6;
-  if (!transmit_ex(frame, n, p, kPeerWcid)) return false;
+  if (!transmit_ex(frame, n, p, sta_cfg.wcid)) return false;
 
   sta.auth_sent++;
   sta.state = StaState::auth_sent;
@@ -121,7 +124,7 @@ bool Device::sta_send_assoc() {
 
   TxParams p{};
   p.rate_mbps = 6;
-  if (!transmit_ex(frame, n, p, kPeerWcid)) return false;
+  if (!transmit_ex(frame, n, p, sta_cfg.wcid)) return false;
 
   sta.assoc_sent++;
   sta.state = StaState::assoc_sent;
@@ -145,7 +148,7 @@ bool Device::sta_program_bss() {
     return false;
   }
 
-  const McuStaRecBasic peer = mcu_make_sta_rec_peer(kPeerWcid, sta_cfg.bssid, sta.aid);
+  const McuStaRecBasic peer = mcu_make_sta_rec_peer(sta_cfg.wcid, sta_cfg.bssid, sta.aid);
   if (!mcu_send_uni(MCU_UNI_CMD_STA_REC_UPDATE, &peer, sizeof(peer), &err)) {
     report(this, kTagSta, err);
     return false;
@@ -175,7 +178,7 @@ bool Device::sta_send_data(const uint8_t *eth, uint32_t len) {
   p.is_ht = false;
   p.rate_mbps = 54; /* a conservative basic rate; rate control comes later */
   p.bw = (sta_cfg.width_mhz >= 80) ? 2 : ((sta_cfg.width_mhz >= 40) ? 1 : 0);
-  if (!transmit_ex(frame, n, p, kPeerWcid)) {
+  if (!transmit_ex(frame, n, p, sta_cfg.wcid)) {
     stats.tx_drop++;
     return false;
   }

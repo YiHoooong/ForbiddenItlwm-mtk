@@ -9,6 +9,7 @@
 #include "mt79_mcu.h"
 #include "mt79_regs.h"
 #include "mt79_ring.h"
+#include "mt79_sta.h"
 #include "mt79_txrx.h"
 #include "mt79_util.h"
 
@@ -203,6 +204,92 @@ void test_mcu_responses() {
   CHECK_EQ(status, 0);
 
   CHECK_EQ(mcu_rsp_seq(rsp, sizeof(rsp)), 0x5);
+}
+
+void test_sta_frames() {
+  section("station frames");
+
+  const uint8_t sa[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  const uint8_t bssid[6] = {0x50, 0x4f, 0x3b, 0x18, 0xa2, 0x0d};
+  uint8_t f[256];
+
+  /* Authentication: open system, transaction sequence 1, status 0. A request
+   * with sequence 0 is not valid and real APs answer it with a failure. */
+  const uint32_t alen = sta_build_auth(f, sizeof(f), sa, bssid, 7);
+  CHECK_EQ(alen, 30);
+  CHECK_EQ(f[0], 0xb0);
+  CHECK(memcmp(f + 4, bssid, 6) == 0);
+  CHECK(memcmp(f + 10, sa, 6) == 0);
+  CHECK_EQ(read_le16(f + 24), 0); /* algorithm: open */
+  CHECK_EQ(read_le16(f + 26), 1); /* transaction sequence */
+  CHECK_EQ(read_le16(f + 28), 0); /* status */
+
+  /* Association request carries the SSID, the DS channel and the rates. */
+  const uint8_t ssid[4] = {'t', 'e', 's', 't'};
+  const uint32_t slen = sta_build_assoc(f, sizeof(f), sa, bssid, 8, ssid, 4, 149);
+  CHECK_EQ(slen, 24 + 4 + 2 + 4 + 2 + 7 + 2 + 1 + 2 + 1);
+  CHECK_EQ(f[0], 0x00);
+  CHECK_EQ(f[24], 0x21); /* capability */
+  CHECK_EQ(f[28], 0);    /* SSID element */
+  CHECK_EQ(f[29], 4);
+  CHECK(memcmp(f + 30, ssid, 4) == 0);
+
+  /* Parsers reject the wrong subtype and read the status/AID out. */
+  uint16_t status = 0xffff;
+  uint16_t aid = 0xffff;
+  uint8_t rsp[64];
+  memset(rsp, 0, sizeof(rsp));
+  rsp[0] = 0x10; /* association response */
+  rsp[24 + 4] = 0; /* status 0 */
+  rsp[24 + 5] = 0;
+  rsp[24 + 6] = 0x23; /* AID 0x123 | the two top bits the AP sets */
+  rsp[24 + 7] = 0xc1;
+  CHECK(sta_parse_assoc(rsp, sizeof(rsp), &status, &aid));
+  CHECK_EQ(status, 0);
+  CHECK_EQ(aid, 0x123);
+  CHECK(!sta_parse_assoc(f, sizeof(f), &status, &aid)); /* not an assoc response */
+
+  /* 802.3 -> 802.11 -> 802.3 round trip. */
+  uint8_t eth[64];
+  memset(eth, 0, sizeof(eth));
+  const uint8_t dst[6] = {0x08, 0x00, 0x11, 0x22, 0x33, 0x44};
+  memcpy(eth, dst, 6);
+  memcpy(eth + 6, sa, 6);
+  eth[12] = 0x08;
+  eth[13] = 0x00;
+  for (uint32_t i = 14; i < sizeof(eth); i++) eth[i] = static_cast<uint8_t>(i);
+
+  uint8_t air[256];
+  const uint32_t airlen = sta_wrap_8023(eth, sizeof(eth), sa, bssid, 9, air, sizeof(air));
+  CHECK_EQ(airlen, 24 + 8 + (sizeof(eth) - 14));
+  CHECK_EQ(air[1], 0x01); /* ToDS */
+  CHECK(memcmp(air + 4, bssid, 6) == 0);
+  CHECK(memcmp(air + 10, sa, 6) == 0);
+  CHECK(memcmp(air + 16, dst, 6) == 0);
+  CHECK_EQ(air[24 + 6], 0x08); /* ethertype carried behind the SNAP header */
+
+  /* Wrap the 802.11 frame as if it came FromDS, then unwrap it back. */
+  uint8_t from_ds[256];
+  memcpy(from_ds, air, airlen);
+  from_ds[1] = 0x02;              /* FromDS */
+  memcpy(from_ds + 4, sa, 6);     /* addr1: us (destination) */
+  memcpy(from_ds + 10, bssid, 6); /* addr2: the AP relays it */
+  memcpy(from_ds + 16, dst, 6);   /* addr3: original source */
+  uint8_t out[256];
+  uint32_t outlen = 0;
+  CHECK(sta_unwrap_to_8023(from_ds, airlen, sa, out, sizeof(out), &outlen));
+  CHECK_EQ(outlen, sizeof(eth));
+  /* FromDS swaps the address roles: addr1 is the destination (us), addr2 is the
+   * BSSID acting as the source. The payload must come through untouched. */
+  CHECK(memcmp(out, sa, 6) == 0);
+  CHECK(memcmp(out + 6, bssid, 6) == 0);
+  CHECK_EQ(out[12], eth[12]);
+  CHECK_EQ(out[13], eth[13]);
+  CHECK(memcmp(out + 14, eth + 14, sizeof(eth) - 14) == 0);
+
+  /* Frames addressed to somebody else must be dropped. */
+  from_ds[4] = 0x0a;
+  CHECK(!sta_unwrap_to_8023(from_ds, airlen, sa, out, sizeof(out), &outlen));
 }
 
 void test_sniffer_payloads() {
@@ -484,6 +571,7 @@ void run_core_tests(const char *firmware_dir) {
   test_channels();
   test_mcu_encode();
   test_mcu_responses();
+  test_sta_frames();
   test_sniffer_payloads();
   test_chan_domain();
   test_firmware_parse();

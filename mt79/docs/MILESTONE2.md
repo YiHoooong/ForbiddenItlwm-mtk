@@ -69,6 +69,30 @@ make kext IO80211=1    # 启用 IO80211 子类，需要匹配的 SDK
 **解锁条件**：装 Xcode 26.7.x（或任何提供 26.7.x 版 `Kernel.framework` 私有头的 SDK），
 让 `IONetworkController` / `IO80211Controller` 的虚表与运行系统一致，再打开 `IO80211=1`。
 
+## 第 3 步：改走 IOEthernetController（当前路线）
+
+IO80211 被 SDK 版本卡住之后，换了一条**公开 API** 的路：`IOEthernetController`。
+
+验证方式很关键：**vtable 不匹配在 `kmutil load` 阶段就会报错，不需要重启**。同样一个子类，
+IO80211 版本报 `Malformed vtable`，而 `IOEthernetController` 版本只报 `requires a reboot`
+（即通过了 vtable 与依赖检查）。所以这条路不需要匹配的 SDK。
+
+代价：macOS 把这块卡当成**有线口**（不会出现在 Wi-Fi 菜单里，没有 Airport 的扫描 UI）。
+收益：数据通路今天就能通，DHCP/IP 都正常。
+
+已实现：
+
+| 部分 | 内容 |
+|---|---|
+| 扫描 | `scanfull`：遍历 11 个信道收集 BSS，结束回到服务信道；`aps` 列出 SSID/BSSID/RSSI/加密 |
+| 认证 | 开放系统 auth（algo 0, seq 1）→ 解析 auth response |
+| 关联 | assoc request（SSID + 速率 + DS）→ 解析 assoc response 取 AID |
+| 固件 | 关联成功后重下发 BSS basic + RLM + 对端 STA_REC（wcid 1） |
+| 数据面 | 802.3 → 802.11（ToDS + LLC/SNAP）；FromDS → 802.3；QoS 头兼容 |
+| 接口 | `IOEthernetInterface` + `outputPacket` / `inputPacket`，链路状态跟关联状态走 |
+
+**未实现：WPA2**。当前只能连开放网络；加密网络需要四次握手 + 固件装密钥 + 软件 CCMP。
+
 ## 需要实现的纯虚函数
 
 `IO80211Controller` 有 69 个 virtual，其中 5 个是纯虚：

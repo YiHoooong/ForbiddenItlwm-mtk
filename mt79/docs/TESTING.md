@@ -4,7 +4,7 @@
 
 ```bash
 make test
-# 215 checks, 0 failures
+# 259 checks, 0 failures
 ```
 
 测试跑在 `tests/fake_device.cpp` 的**寄存器级 MT7922 模型**上。模型只通过寄存器接口与核心交互：

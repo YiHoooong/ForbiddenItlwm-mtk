@@ -97,6 +97,14 @@ void com_mt79_driver::free() {
 }
 
 IOService *com_mt79_driver::probe(IOService *provider, SInt32 *score) {
+  /* Progress is recorded as properties on the provider, not in the log.
+   * IOLog from this kext does not survive into either the boot console or the
+   * unified log (searched: zero "MT79:" entries in four hours of log), while
+   * the family's own IOLog does. The IOPCIDevice node stays in the registry no
+   * matter what start() decides, so `ioreg -n pci14c3,616` reports exactly how
+   * far the driver got -- readable on the next boot, hang or not. */
+  if (provider != nullptr) provider->setProperty("MT79Probe", "entered");
+
   IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
   if (pci == nullptr) return nullptr;
 
@@ -119,19 +127,24 @@ bool com_mt79_driver::start(IOService *provider) {
    * that precedes everything else. If this line is missing from a frozen screen,
    * nothing below it executed. */
   IOLog("MT79: start entered, provider %p\n", provider);
+  if (provider != nullptr) provider->setProperty("MT79Start", "entered");
 
-  /* `mt79mode` separates the two ways this kext can hurt a boot:
-   *  0  presence test -- the bundle loads and matches, then refuses the device
-   *     without touching IO80211 or the hardware at all. A hang here means the
-   *     kext's mere presence is the problem, not any code we wrote.
-   *  1  the Airport chain -- work loop, super::start(), then mt79stage decides
-   *     how far into the device bring-up it goes.
-   *  2  the stand-alone build's behaviour (no IO80211 involvement). */
-  int mode = MT79_WITH_IO80211 ? 0 : 2;
+  /* `mt79mode` walks the bring-up one rung at a time, because a hang leaves
+   * nothing behind to read afterwards -- no panic report, no nvram record, and
+   * (measured) no unified-log entry from this kext. Each rung is a yes/no boot:
+   *  0  presence test -- the bundle loads and matches, then refuses the device.
+   *     Nothing below runs: no work loop, no IO80211, no hardware.
+   *  1  work loop only -- build the Airport work queue, then refuse. Isolates
+   *     loop creation from everything the family does with it.
+   *  2  work loop + super::start(), then mt79stage decides how far into the
+   *     device bring-up it goes (0 leaves the hardware untouched).
+   *  3  the stand-alone build's behaviour (no IO80211 involvement). */
+  int mode = MT79_WITH_IO80211 ? 1 : 3;
   PE_parse_boot_argn("mt79mode", &mode, sizeof(mode));
   setProperty("MT79Mode", (uint64_t)mode, 32);
   if (mode == 0) {
     IOLog("MT79: mt79mode=0, presence test only, refusing the device\n");
+    if (provider != nullptr) provider->setProperty("MT79Start", "mode0-stop");
     return false;
   }
 
@@ -157,6 +170,14 @@ bool com_mt79_driver::start(IOService *provider) {
     return false;
   }
   IOLog("MT79: work loop %p ready before super::start\n", fWorkLoop);
+  provider->setProperty("MT79Start", "workqueue-ok");
+  if (mode == 1) {
+    /* The loop exists now. If the machine comes up, loop creation is innocent
+     * and everything that hangs is inside the family chain below. */
+    IOLog("MT79: mt79mode=1, work loop built, refusing before super::start\n");
+    provider->setProperty("MT79Start", "mode1-stop");
+    return false;
+  }
 #endif
 
 #if MT79_WITH_IO80211
@@ -165,11 +186,13 @@ bool com_mt79_driver::start(IOService *provider) {
   if (!super::start(provider)) {
 #if MT79_WITH_IO80211
     IOLog("MT79: IO80211Controller::start refused; work loop was %p\n", fWorkLoop);
+    provider->setProperty("MT79Start", "super-start-failed");
 #endif
     return false;
   }
 #if MT79_WITH_IO80211
   IOLog("MT79: IO80211Controller::start returned true\n");
+  provider->setProperty("MT79Start", "super-start-ok");
 #endif
 
   fProvider = OSDynamicCast(IOPCIDevice, provider);

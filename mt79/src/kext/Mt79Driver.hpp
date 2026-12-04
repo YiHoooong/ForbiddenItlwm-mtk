@@ -144,6 +144,7 @@ private:
   void armTimer(uint32_t ms);
 
   static void timerTrampoline(OSObject *owner, IOTimerEventSource *sender);
+  static void startGuardTrampoline(OSObject *owner, IOTimerEventSource *sender);
   static void rxTrampoline(void *ctx, const mt79::RxFrame &frame);
   static void rx8023Trampoline(void *ctx, const uint8_t *frame, uint32_t len);
   void timerFired();
@@ -190,6 +191,8 @@ private:
   IOLock *fLock = nullptr;
   IOWorkLoop *fWorkLoop = nullptr;
   IOTimerEventSource *fTimer = nullptr;
+  /* Fires only if super::start() never returns; see start(). */
+  IOTimerEventSource *fStartGuard = nullptr;
 
   uint32_t fPollIntervalMs = 10;
   uint32_t fPollRuns = 0;

@@ -73,6 +73,12 @@ bool com_mt79_driver::init(OSDictionary *dictionary) {
 void com_mt79_driver::free() {
   stopCore();
 
+  if (fStartGuard != nullptr) {
+    fStartGuard->cancelTimeout();
+    if (fWorkLoop != nullptr) fWorkLoop->removeEventSource(fStartGuard);
+    fStartGuard->release();
+    fStartGuard = nullptr;
+  }
   if (fTimer != nullptr) {
     fTimer->release();
     fTimer = nullptr;
@@ -139,7 +145,7 @@ bool com_mt79_driver::start(IOService *provider) {
    *  2  work loop + super::start(), then mt79stage decides how far into the
    *     device bring-up it goes (0 leaves the hardware untouched).
    *  3  the stand-alone build's behaviour (no IO80211 involvement). */
-  int mode = MT79_WITH_IO80211 ? 1 : 3;
+  int mode = MT79_WITH_IO80211 ? 2 : 3;
   PE_parse_boot_argn("mt79mode", &mode, sizeof(mode));
   setProperty("MT79Mode", (uint64_t)mode, 32);
   if (mode == 0) {
@@ -182,8 +188,32 @@ bool com_mt79_driver::start(IOService *provider) {
 
 #if MT79_WITH_IO80211
   IOLog("MT79: entering IO80211Controller::start\n");
+  /* Dead-man switch. A hang inside the family chain leaves nothing at all
+   * behind: no panic report, no nvram record, no log entry (measured -- this
+   * kext's IOLog never reaches either console or unified log). So do not wait
+   * for evidence that will never appear: force a panic from our own work loop
+   * if the call has not returned by the deadline. A panic dumps every thread's
+   * stack, including the boot thread parked inside Apple's code, which is
+   * exactly the question being asked. */
+  fStartGuard = IOTimerEventSource::timerEventSource(this, &com_mt79_driver::startGuardTrampoline);
+  if (fStartGuard != nullptr && fWorkLoop != nullptr &&
+      fWorkLoop->addEventSource(fStartGuard) == kIOReturnSuccess) {
+    fStartGuard->setTimeoutMS(30000);
+  } else {
+    IOLog("MT79: start guard unavailable, a hang here will be silent\n");
+    OSSafeReleaseNULL(fStartGuard);
+  }
 #endif
-  if (!super::start(provider)) {
+  const bool family_started = super::start(provider);
+#if MT79_WITH_IO80211
+  if (fStartGuard != nullptr) {
+    fStartGuard->cancelTimeout();
+    fWorkLoop->removeEventSource(fStartGuard);
+    fStartGuard->release();
+    fStartGuard = nullptr;
+  }
+#endif
+  if (!family_started) {
 #if MT79_WITH_IO80211
     IOLog("MT79: IO80211Controller::start refused; work loop was %p\n", fWorkLoop);
     provider->setProperty("MT79Start", "super-start-failed");
@@ -512,6 +542,15 @@ void com_mt79_driver::stopCore() {
 void com_mt79_driver::timerTrampoline(OSObject *owner, IOTimerEventSource *sender) {
   (void)sender;
   static_cast<com_mt79_driver *>(owner)->timerFired();
+}
+
+void com_mt79_driver::startGuardTrampoline(OSObject *owner, IOTimerEventSource *sender) {
+  (void)owner;
+  (void)sender;
+  /* Deliberate panic: the machine is already unusable at this point, and this
+   * is the only way to learn where the boot thread is stuck. The panic string
+   * also names this driver, so a panic log on the ESP is unambiguous. */
+  panic("MT79: IO80211Controller::start() did not return within 30s");
 }
 
 void com_mt79_driver::armTimer(uint32_t ms) {
